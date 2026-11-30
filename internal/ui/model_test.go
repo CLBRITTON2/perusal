@@ -908,6 +908,16 @@ func TestOverviewWork(t *testing.T) {
 	t.Run("refreshListsNewRowsByPathAfterTheListedOnesAndDropsGoneOnes",
 		refreshListsNewRowsByPathAfterTheListedOnesAndDropsGoneOnes)
 	t.Run("reopeningTheOverviewListsTheFocusedRowsThenByPath", reopeningTheOverviewListsTheFocusedRowsThenByPath)
+	t.Run("reopeningAfterASortKeepsTheOrderUntilTheLastPendingRowLoads",
+		reopeningAfterASortKeepsTheOrderUntilTheLastPendingRowLoads)
+	t.Run("reopeningAfterASortSortsByWorkWhenTheLastPendingRowIsSkipped",
+		reopeningAfterASortSortsByWorkWhenTheLastPendingRowIsSkipped)
+	t.Run("reopeningAfterASortSortsByWorkWhenTheLastPendingRowLoads",
+		reopeningAfterASortSortsByWorkWhenTheLastPendingRowLoads)
+	t.Run("theSortOnTheLastLoadKeepsTheSelectedRow", theSortOnTheLastLoadKeepsTheSelectedRow)
+	t.Run("aRowGainingWorkAfterTheSortOnTheLastLoadStaysInPlace",
+		aRowGainingWorkAfterTheSortOnTheLastLoadStaysInPlace)
+	t.Run("refreshAfterTheSortOnTheLastLoadKeepsTheOrder", refreshAfterTheSortOnTheLastLoadKeepsTheOrder)
 	t.Run("hideLeavesTheFocusedPendingAndWorkRowsAndRetitlesThePane",
 		hideLeavesTheFocusedPendingAndWorkRowsAndRetitlesThePane)
 	t.Run("hideAgainShowsEveryRow", hideAgainShowsEveryRow)
@@ -918,7 +928,10 @@ func TestOverviewWork(t *testing.T) {
 	t.Run("hidingSurvivesAFocusSwitchWithTheOverviewOpen", hidingSurvivesAFocusSwitchWithTheOverviewOpen)
 	t.Run("aQueryWhileHidingTitlesThePaneWithBoth", aQueryWhileHidingTitlesThePaneWithBoth)
 	t.Run("hidingEveryRowSaysNoRepositoriesWithWork", hidingEveryRowSaysNoRepositoriesWithWork)
-	t.Run("reopeningTheOverviewStartsWithHidingOff", reopeningTheOverviewStartsWithHidingOff)
+	t.Run("reopeningTheOverviewKeepsHiding", reopeningTheOverviewKeepsHiding)
+	t.Run("theViewStateHoldsSortAndHide", theViewStateHoldsSortAndHide)
+	t.Run("aRestoredSortSortsTheFirstOpenByWork", aRestoredSortSortsTheFirstOpenByWork)
+	t.Run("aRestoredHideHidesTheFirstOpensRowsWithNoWork", aRestoredHideHidesTheFirstOpensRowsWithNoWork)
 }
 
 func sortListsTheFocusedRowsThenTheRowsWithWorkThenTheRest(t *testing.T) {
@@ -993,6 +1006,96 @@ func reopeningTheOverviewListsTheFocusedRowsThenByPath(t *testing.T) {
 
 	want := []string{"first", "alpha", "beta", "changed", "incoming", "outgoing", "pending", "refused", "zeta"}
 	require.Equal(t, want, paths)
+}
+
+func reopeningAfterASortKeepsTheOrderUntilTheLastPendingRowLoads(t *testing.T) {
+	model := overviewReopenedAfterASort(t)
+
+	model = loadRowsWithWork(t, model)
+	paths := overviewPaths(model)
+
+	want := []string{"first", "alpha", "beta", "changed", "incoming", "outgoing", "pending", "refused", "zeta"}
+	require.Equal(t, want, paths)
+}
+
+func reopeningAfterASortSortsByWorkWhenTheLastPendingRowIsSkipped(t *testing.T) {
+	model := loadRowsWithWork(t, overviewReopenedAfterASort(t))
+
+	model = update(t, model, overviewRowFailureMsg{dir: "C:/dev/pending", err: errors.New("run git status in C:/dev/pending")})
+	paths := overviewPaths(model)
+
+	want := []string{"first", "changed", "incoming", "outgoing", "alpha", "beta", "refused", "zeta"}
+	require.Equal(t, want, paths)
+}
+
+func reopeningAfterASortSortsByWorkWhenTheLastPendingRowLoads(t *testing.T) {
+	model := loadRowsWithWork(t, overviewReopenedAfterASort(t))
+
+	model = update(t, model, overviewRowMsg{row: repositoryRow{FoundRepository: foundAt("pending", "C:/dev/pending")}})
+	paths := overviewPaths(model)
+
+	want := []string{"first", "changed", "incoming", "outgoing", "alpha", "beta", "pending", "refused", "zeta"}
+	require.Equal(t, want, paths)
+}
+
+func theSortOnTheLastLoadKeepsTheSelectedRow(t *testing.T) {
+	model := loadRowsWithWork(t, overviewReopenedAfterASort(t))
+	model = update(t, model, tea.KeyPressMsg{Code: 'j', Text: "j"})
+
+	model = update(t, model, overviewRowFailureMsg{dir: "C:/dev/pending", err: errors.New("run git status in C:/dev/pending")})
+	selected, _ := model.overview.selectedRow()
+	selectedPath := selected.relativePath()
+
+	require.Equal(t, "alpha", selectedPath)
+	require.Equal(t, 4, model.overview.selected)
+}
+
+func aRowGainingWorkAfterTheSortOnTheLastLoadStaysInPlace(t *testing.T) {
+	model := loadRowsWithWork(t, overviewReopenedAfterASort(t))
+	model = update(t, model, overviewRowFailureMsg{dir: "C:/dev/pending", err: errors.New("run git status in C:/dev/pending")})
+
+	model = update(t, model, overviewRowMsg{row: rowWithChangedFile("zeta", "C:/dev/zeta")})
+	paths := overviewPaths(model)
+
+	want := []string{"first", "changed", "incoming", "outgoing", "alpha", "beta", "refused", "zeta"}
+	require.Equal(t, want, paths)
+}
+
+func refreshAfterTheSortOnTheLastLoadKeepsTheOrder(t *testing.T) {
+	model := loadRowsWithWork(t, overviewReopenedAfterASort(t))
+	model = update(t, model, overviewRowFailureMsg{dir: "C:/dev/pending", err: errors.New("run git status in C:/dev/pending")})
+	model = update(t, model, tea.KeyPressMsg{Code: 'r', Text: "r"})
+	model = update(t, model, overviewMsg{rows: pendingRowsWithWork()})
+	model = loadRowsWithWork(t, model)
+	model = update(t, model, overviewRowMsg{row: rowWithChangedFile("zeta", "C:/dev/zeta")})
+
+	model = update(t, model, overviewRowFailureMsg{dir: "C:/dev/pending", err: errors.New("run git status in C:/dev/pending")})
+	paths := overviewPaths(model)
+
+	want := []string{"first", "changed", "incoming", "outgoing", "alpha", "beta", "refused", "zeta"}
+	require.Equal(t, want, paths)
+}
+
+// overviewReopenedAfterASort lists pendingRowsWithWork, none loaded yet, in the overview reopened after an s.
+func overviewReopenedAfterASort(t *testing.T) Model {
+	t.Helper()
+	model := overviewWithWork(t)
+	model = update(t, model, tea.KeyPressMsg{Code: 's', Text: "s"})
+	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
+	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
+	return update(t, model, overviewMsg{rows: pendingRowsWithWork()})
+}
+
+// loadRowsWithWork loads every row of rowsWithWork but the pending one, which stays the last pending row.
+func loadRowsWithWork(t *testing.T, model Model) Model {
+	t.Helper()
+	for _, row := range rowsWithWork() {
+		loaded, isLoaded := row.(repositoryRow)
+		if isLoaded {
+			model = update(t, model, overviewRowMsg{row: loaded})
+		}
+	}
+	return model
 }
 
 // pendingRowsWithWork is what a refresh of rowsWithWork lists before any row loads.
@@ -1124,17 +1227,61 @@ func hidingEveryRowSaysNoRepositoriesWithWork(t *testing.T) {
 	require.Contains(t, screen, "no repositories with work")
 }
 
-func reopeningTheOverviewStartsWithHidingOff(t *testing.T) {
+func reopeningTheOverviewKeepsHiding(t *testing.T) {
 	model := overviewWithWork(t)
 	model = update(t, model, tea.KeyPressMsg{Code: 'h', Text: "h"})
 	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
 
 	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
-	model = update(t, model, overviewMsg{rows: rowsWithWork()})
+	model = update(t, model, overviewMsg{rows: pendingRowsWithWork()})
+	model = update(t, model, overviewRowMsg{row: repositoryRow{FoundRepository: foundAt("pending", "C:/dev/pending")}})
+	model = loadRowsWithWork(t, model)
+	paths := overviewPaths(model)
+	screen := plainScreen(model)
+
+	want := []string{"first", "changed", "incoming", "outgoing"}
+	require.Equal(t, want, paths)
+	require.Contains(t, screen, "repositories with work")
+}
+
+func theViewStateHoldsSortAndHide(t *testing.T) {
+	model := overviewWithWork(t)
+
+	model = typeText(t, model, "sh")
+	viewState := model.ViewState()
+
+	require.True(t, viewState.SortingOverviewByWork)
+	require.True(t, viewState.HidingOverviewRowsWithNoWork)
+}
+
+func aRestoredSortSortsTheFirstOpenByWork(t *testing.T) {
+	model := overviewOpenedFromViewState(t, ViewState{SortingOverviewByWork: true})
+
+	model = update(t, model, overviewRowMsg{row: repositoryRow{FoundRepository: foundAt("pending", "C:/dev/pending")}})
 	paths := overviewPaths(model)
 
-	require.False(t, model.hidingRowsWithNoWork)
-	require.Len(t, paths, 9)
+	want := []string{"first", "changed", "incoming", "outgoing", "alpha", "beta", "pending", "refused", "zeta"}
+	require.Equal(t, want, paths)
+}
+
+func aRestoredHideHidesTheFirstOpensRowsWithNoWork(t *testing.T) {
+	model := overviewOpenedFromViewState(t, ViewState{HidingOverviewRowsWithNoWork: true})
+
+	model = update(t, model, overviewRowMsg{row: repositoryRow{FoundRepository: foundAt("pending", "C:/dev/pending")}})
+	paths := overviewPaths(model)
+
+	want := []string{"first", "changed", "incoming", "outgoing"}
+	require.Equal(t, want, paths)
+}
+
+// overviewOpenedFromViewState opens the overview of a run started with viewState, leaving pending the last row to load.
+func overviewOpenedFromViewState(t *testing.T, viewState ViewState) Model {
+	t.Helper()
+	model := focusOnSeveral(t, map[string]bool{"C:/dev/cwd": false, "C:/dev/first": true, "C:/dev/second": false})
+	model = model.WithViewState(viewState)
+	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
+	model = update(t, model, overviewMsg{rows: pendingRowsWithWork()})
+	return loadRowsWithWork(t, model)
 }
 
 // overviewWithWork lists the focused first, clean alpha, beta and zeta, changed with an uncommitted file, outgoing and

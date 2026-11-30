@@ -354,7 +354,7 @@ func (m Model) openOverview() (tea.Model, tea.Cmd) {
 	m.overviewRows = []overviewRow{}
 	m.overviewQuery.Reset()
 	m.overviewQuery.Blur()
-	m.hidingRowsWithNoWork = false
+	m.sortingByWorkOnLastLoad = m.sortingOverviewByWork
 	return m, overviewRequest{findRepositories: m.findRepositories}.load
 }
 
@@ -491,6 +491,22 @@ func (m Model) withOverviewSortedByWork() Model {
 	return m.withOverviewRows(rows)
 }
 
+// withOverviewSortedOnLastLoad waits for the table, since the rows are empty until the open's row list arrives.
+func (m Model) withOverviewSortedOnLastLoad() Model {
+	if !m.sortingByWorkOnLastLoad || !m.overview.loaded {
+		return m
+	}
+	isPending := func(row overviewRow) bool {
+		_, pending := row.(pendingRow)
+		return pending
+	}
+	if slices.ContainsFunc(m.overviewRows, isPending) {
+		return m
+	}
+	m.sortingByWorkOnLastLoad = false
+	return m.withOverviewSortedByWork()
+}
+
 func (m Model) workRank(row overviewRow) int {
 	loaded, isLoaded := row.(repositoryRow)
 	switch {
@@ -567,6 +583,7 @@ func (m Model) updateOverview(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.overview = m.overview.withSelected(m.overview.selected - 1).scrolled(m.overviewTableInnerHeight())
 		return m, nil
 	case key.Matches(msg, sortByWorkKey):
+		m.sortingOverviewByWork = true
 		return m.withOverviewSortedByWork(), nil
 	case key.Matches(msg, hideNoWorkKey):
 		m.hidingRowsWithNoWork = !m.hidingRowsWithNoWork

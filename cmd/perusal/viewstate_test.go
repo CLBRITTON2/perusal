@@ -13,7 +13,8 @@ func TestTheViewStateSavedOnQuitLoadsOnTheNextRun(t *testing.T) {
 	firstRun, err := loadViewState(path)
 	require.NoError(t, err)
 	require.Zero(t, firstRun)
-	saved := ui.ViewState{LogView: true, FullscreenDiff: false, WholeFile: true, Unified: true}
+	saved := ui.ViewState{LogView: true, FullscreenDiff: false, WholeFile: true, Unified: true,
+		SortingOverviewByWork: true, HidingOverviewRowsWithNoWork: true}
 
 	err = saveViewState(path, saved)
 	require.NoError(t, err)

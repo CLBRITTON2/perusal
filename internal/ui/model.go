@@ -112,12 +112,14 @@ type display struct {
 	height         int
 }
 
-// ViewState is the part of the display perusal keeps from one run to the next.
+// ViewState is the part of the display and the overview's s and h that perusal keeps from one run to the next.
 type ViewState struct {
-	LogView        bool `json:"logView"`
-	FullscreenDiff bool `json:"fullscreenDiff"`
-	WholeFile      bool `json:"wholeFile"`
-	Unified        bool `json:"unified"`
+	LogView                      bool `json:"logView"`
+	FullscreenDiff               bool `json:"fullscreenDiff"`
+	WholeFile                    bool `json:"wholeFile"`
+	Unified                      bool `json:"unified"`
+	SortingOverviewByWork        bool `json:"sortingOverviewByWork"`
+	HidingOverviewRowsWithNoWork bool `json:"hidingOverviewRowsWithNoWork"`
 }
 
 type footer struct {
@@ -155,6 +157,10 @@ type Model struct {
 	overviewRows         []overviewRow
 	overviewQuery        textinput.Model
 	hidingRowsWithNoWork bool
+	// sortingOverviewByWork records an s, and sortingByWorkOnLastLoad has the overview opened since
+	// re-sort once its last pending row loads.
+	sortingOverviewByWork   bool
+	sortingByWorkOnLastLoad bool
 	// syncing maps the Dir of each repository an overview pull, fetch or rebase is running in to what its row shows.
 	syncing      map[string]string
 	branches     branchList
@@ -289,15 +295,19 @@ func (m Model) WithViewState(viewState ViewState) Model {
 	m.fullscreenDiff = viewState.FullscreenDiff
 	m.wholeFile = viewState.WholeFile
 	m.unified = viewState.Unified
+	m.sortingOverviewByWork = viewState.SortingOverviewByWork
+	m.hidingRowsWithNoWork = viewState.HidingOverviewRowsWithNoWork
 	return m
 }
 
 func (m Model) ViewState() ViewState {
 	return ViewState{
-		LogView:        m.view == viewLog,
-		FullscreenDiff: m.fullscreenDiff,
-		WholeFile:      m.wholeFile,
-		Unified:        m.unified,
+		LogView:                      m.view == viewLog,
+		FullscreenDiff:               m.fullscreenDiff,
+		WholeFile:                    m.wholeFile,
+		Unified:                      m.unified,
+		SortingOverviewByWork:        m.sortingOverviewByWork,
+		HidingOverviewRowsWithNoWork: m.hidingRowsWithNoWork,
 	}
 }
 
@@ -465,9 +475,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case fetchedAllMsg:
 		return m.withOverviewFetchedAll(msg)
 	case overviewRowMsg:
-		return m.withOverviewRow(msg.row), nil
+		return m.withOverviewRow(msg.row).withOverviewSortedOnLastLoad(), nil
 	case overviewRowFailureMsg:
-		return m.withOverviewRowFailed(msg), nil
+		return m.withOverviewRowFailed(msg).withOverviewSortedOnLastLoad(), nil
 	case syncFailureMsg:
 		m.syncing = withoutDirs(m.syncing, []string{msg.dir})
 		return m.withFooterError(msg.err.Error()), nil
@@ -710,6 +720,8 @@ func (m Model) withRepository(repository gitrepo.Repository, rejection string) M
 	next.overviewRows = m.overviewRows
 	next.overviewQuery = m.overviewQuery
 	next.hidingRowsWithNoWork = m.hidingRowsWithNoWork
+	next.sortingOverviewByWork = m.sortingOverviewByWork
+	next.sortingByWorkOnLastLoad = m.sortingByWorkOnLastLoad
 	next.syncing = m.syncing
 	next.takeFailure = m.takeFailure
 	next.ownerStateFailure = m.ownerStateFailure

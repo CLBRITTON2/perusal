@@ -17,6 +17,9 @@ release go under `## [Unreleased]`, renamed to the version when it is tagged.
   or description, so `backspace` clears it and typing replaces it.
 - The overview's repository table takes one line per work tree instead of the top half of the screen, and the
   changes, outgoing and incoming panes below it take the rest, at least 5 rows.
+- In the overview, `s` sorts the focused repositories first, then the ones with work, then the rest, and `h` hides
+  the ones with no work. Both last across closing the overview and restarting perusal: once `s` is pressed, each
+  open sorts by work once its last repository has loaded.
 
 ## [0.2.0] - 2026-11-21
 
