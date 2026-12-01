@@ -100,7 +100,7 @@ func cloneWithTwoRemotes(t *testing.T) string {
 	return clone
 }
 
-func TestCreateBranchStartsAtTheStartPointWithNoUpstreamAndKeepsUncommittedChanges(t *testing.T) {
+func TestCreateBranchStartsAtTheStartPointWithNoUpstream(t *testing.T) {
 	_, clone := pushedClone(t)
 	runSteps(t, clone, [][]string{{"-C", clone, "commit", "--allow-empty", "--message", "Local"}})
 	writeFile(t, filepath.Join(clone, "edit.txt"), "edit\n")

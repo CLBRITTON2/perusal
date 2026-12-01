@@ -42,7 +42,7 @@ func TestRenderUnifiedListsRemovedLinesAboveAddedOnes(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
-func TestWrapRowsGivesAClusterWiderThanTheRowARowOfItsOwn(t *testing.T) {
+func TestWrapRowsGivesAnOverwideClusterItsOwnRow(t *testing.T) {
 	got := wrapRows("世界", 1)
 
 	want := []diff.Span{{Start: 0, End: 3}, {Start: 3, End: 6}}

@@ -141,7 +141,7 @@ func agentCopyDirsRefusesARepositoryOutsideTheOwnerDirectory(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestExistingOnAgentHostDropsAWorkTreeRemovedOnTheAgentHost(t *testing.T) {
+func TestExistingOnAgentHostDropsARemovedWorkTree(t *testing.T) {
 	agentDir := t.TempDir()
 	removedDir := filepath.Join(agentDir, "removed")
 	kept := MissingWorkTree{AgentDir: agentDir, RelativePath: "worktrees/repo/kept"}
@@ -271,10 +271,10 @@ func doesNotOpenTheRepositoryAboveAnUnusableGitDir(t *testing.T) {
 func TestMissingWorkTree(t *testing.T) {
 	t.Run("resolveReportsAnAgentHostsWorkTreeTheOwnerLacksOnce", resolveReportsAnAgentHostsWorkTreeTheOwnerLacksOnce)
 	t.Run("resolveRefusesTheSamePathWithoutAnAgentHost", resolveRefusesTheSamePathWithoutAnAgentHost)
-	t.Run("resolveAgainFindsTheSameWhileTheWorkTreeIsMissing", resolveAgainFindsTheSameWhileTheWorkTreeIsMissing)
+	t.Run("resolveAgainIsUnchangedWhileTheOwnerLacksTheWorkTree", resolveAgainIsUnchangedWhileTheOwnerLacksTheWorkTree)
 }
 
-func resolveAgainFindsTheSameWhileTheWorkTreeIsMissing(t *testing.T) {
+func resolveAgainIsUnchangedWhileTheOwnerLacksTheWorkTree(t *testing.T) {
 	devDir := t.TempDir()
 	lines := claudeXFocusLines(t, devDir)
 	focusFile := focusFileHolding(t, strings.Join(lines, "\n"))
@@ -347,14 +347,11 @@ func claudeXFocusLines(t *testing.T, devDir string) []string {
 	}
 }
 
-func TestFindRepositoriesRefusesAnUnprotectedOneAndSkipsANestedOne(t *testing.T) {
+func TestFindRepositoriesRefusesAnUnprotectedOne(t *testing.T) {
 	devDir := t.TempDir()
 	repository := filepath.Join(devDir, "org", "repo")
 	gitInit(t, repository)
 	denyGuests(t, filepath.Join(repository, ".git"), deniedWriteMask)
-	vendored := filepath.Join(repository, "vendored")
-	gitInit(t, vendored)
-	denyGuests(t, filepath.Join(vendored, ".git"), deniedWriteMask)
 	gitInit(t, filepath.Join(devDir, "plain"))
 	mustMkdir(t, filepath.Join(devDir, "notes"))
 	rules := guestRules(t, devDir, "")
@@ -369,6 +366,24 @@ func TestFindRepositoriesRefusesAnUnprotectedOneAndSkipsANestedOne(t *testing.T)
 	require.Equal(t, "plain", refusal.RelativePath)
 	summary := refusal.Summary()
 	require.Equal(t, "not write-denied to the agent", summary)
+}
+
+func TestFindRepositoriesSkipsANestedOne(t *testing.T) {
+	devDir := t.TempDir()
+	repository := filepath.Join(devDir, "org", "repo")
+	gitInit(t, repository)
+	denyGuests(t, filepath.Join(repository, ".git"), deniedWriteMask)
+	vendored := filepath.Join(repository, "vendored")
+	gitInit(t, vendored)
+	denyGuests(t, filepath.Join(vendored, ".git"), deniedWriteMask)
+	rules := guestRules(t, devDir, "")
+
+	got, err := FindRepositories(context.Background(), rules)
+
+	require.NoError(t, err)
+	require.Len(t, got.Repositories, 1)
+	require.Equal(t, "org/repo", got.Repositories[0].RelativePath)
+	require.Empty(t, got.Refusals)
 }
 
 func TestFindRepositoriesListsAnUnprotectedOneForAnAgentHost(t *testing.T) {

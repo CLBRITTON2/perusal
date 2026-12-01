@@ -10,18 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWorkTreesListsTheMainOneFirstAndSkipsOneWhoseFolderIsGone(t *testing.T) {
+func TestWorkTreesListsTheMainOneFirst(t *testing.T) {
 	_, clone := pushedClone(t)
 	side := filepath.Join(t.TempDir(), "side")
 	detached := filepath.Join(t.TempDir(), "detached")
-	gone := filepath.Join(t.TempDir(), "gone")
 	runSteps(t, clone, [][]string{
 		{"worktree", "add", "-b", "side", side},
 		{"worktree", "add", "--detach", detached},
-		{"worktree", "add", "-b", "gone", gone},
 	})
-	removeErr := os.RemoveAll(gone)
-	require.NoError(t, removeErr)
 
 	workTrees, err := Repository{Dir: side}.WorkTrees(context.Background())
 
@@ -34,11 +30,29 @@ func TestWorkTreesListsTheMainOneFirstAndSkipsOneWhoseFolderIsGone(t *testing.T)
 	require.Equal(t, want, workTrees)
 }
 
+func TestWorkTreesSkipsOneWhoseFolderIsGone(t *testing.T) {
+	_, clone := pushedClone(t)
+	gone := filepath.Join(t.TempDir(), "gone")
+	runSteps(t, clone, [][]string{
+		{"worktree", "add", "-b", "gone", gone},
+	})
+	removeErr := os.RemoveAll(gone)
+	require.NoError(t, removeErr)
+
+	workTrees, err := Repository{Dir: clone}.WorkTrees(context.Background())
+
+	require.NoError(t, err)
+	want := []WorkTree{
+		{Path: filepath.ToSlash(clone), Branch: "main"},
+	}
+	require.Equal(t, want, workTrees)
+}
+
 func TestRemoveWorkTree(t *testing.T) {
 	t.Run("removesTheWorkTreeItsUnmergedBranchAndItsTakenRef", removesTheWorkTreeItsUnmergedBranchAndItsTakenRef)
 	t.Run("removesAWorkTreeNothingWasTakenInto", removesAWorkTreeNothingWasTakenInto)
-	t.Run("refusesAWorkTreeWithUncommittedChangesAndKeepsItsBranch",
-		refusesAWorkTreeWithUncommittedChangesAndKeepsItsBranch)
+	t.Run("refusesAWorkTreeWithUncommittedChanges",
+		refusesAWorkTreeWithUncommittedChanges)
 }
 
 func removesTheWorkTreeItsUnmergedBranchAndItsTakenRef(t *testing.T) {
@@ -65,7 +79,7 @@ func removesAWorkTreeNothingWasTakenInto(t *testing.T) {
 	assertSideWorkTreeAndRefsGone(t, clone, side)
 }
 
-func refusesAWorkTreeWithUncommittedChangesAndKeepsItsBranch(t *testing.T) {
+func refusesAWorkTreeWithUncommittedChanges(t *testing.T) {
 	clone, side := cloneWithSideWorkTree(t)
 	untracked := filepath.Join(side, "side.txt")
 	writeFile(t, untracked, "side\n")

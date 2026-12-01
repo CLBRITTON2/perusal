@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReadOwnerStateKeepsEachFailedReadAndRefusedPathAsItsRefusal(t *testing.T) {
+func TestReadOwnerStateKeepsEachFailureAsARefusal(t *testing.T) {
 	devDir := t.TempDir()
 	repository, side := repositoryWithWorkTree(t, devDir)
 	mustGit(t, "-C", repository, "update-ref", "refs/perusal/taken/heads/trunk", "HEAD")
@@ -63,7 +63,7 @@ func TestReadOwnerStateKeepsEachFailedReadAndRefusedPathAsItsRefusal(t *testing.
 	require.Equal(t, want, state)
 }
 
-func TestReadOwnerStateListsOnlyWorkTreesWhoseCloneIsOnTheAgentHostAfterAScanOfOneScript(t *testing.T) {
+func TestReadOwnerStateListsOnlyWorkTreesWhoseCloneIsOnTheAgentHost(t *testing.T) {
 	devDir := t.TempDir()
 	repository, side := repositoryWithWorkTree(t, devDir)
 	gitInit(t, filepath.Join(devDir, "laptop-only"))
@@ -152,7 +152,7 @@ func TestScanOwnerDirReusesTheRepositoryOpenedForAnUnchangedGitDir(t *testing.T)
 	require.Equal(t, []string{repository, cachedSideDir}, dirs)
 }
 
-func TestReadOwnerStateReadsAFailedWorkTreeAgainWhileItsGitStateFilesAreUnchanged(t *testing.T) {
+func TestReadOwnerStateRereadsAFailedWorkTreeWithUnchangedGitState(t *testing.T) {
 	devDir := t.TempDir()
 	repositoryWithWorkTree(t, devDir)
 	agentDir := agentDirHolding(t, "repo")

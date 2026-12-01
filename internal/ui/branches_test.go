@@ -12,8 +12,8 @@ import (
 )
 
 func TestDeleteBranch(t *testing.T) {
-	t.Run("aMergedBranchIsDeletedAfterAConfirmAndTheListReloadsInPlace",
-		aMergedBranchIsDeletedAfterAConfirmAndTheListReloadsInPlace)
+	t.Run("aMergedBranchIsDeletedAfterAConfirm",
+		aMergedBranchIsDeletedAfterAConfirm)
 	t.Run("anUnmergedBranchIsDeletedAfterAWarning", anUnmergedBranchIsDeletedAfterAWarning)
 	t.Run("refusesTheCurrentBranch", refusesTheCurrentBranch)
 	t.Run("refusesTheDefaultBranch", refusesTheDefaultBranch)
@@ -22,7 +22,7 @@ func TestDeleteBranch(t *testing.T) {
 	t.Run("refusesARemoteBranch", refusesARemoteBranch)
 }
 
-func aMergedBranchIsDeletedAfterAConfirmAndTheListReloadsInPlace(t *testing.T) {
+func aMergedBranchIsDeletedAfterAConfirm(t *testing.T) {
 	branches := branchesOf(t, gitrepo.Status{}, originMain())
 	model := selectRow(t, branches, 2)
 	screen := plainScreen(model)
@@ -215,14 +215,14 @@ func closesTheListAndReloadsTheStatus(t *testing.T) {
 }
 
 func TestNewBranch(t *testing.T) {
-	t.Run("isCreatedFromTheDefaultBranchWithTheUncommittedFilesAndClosesTheList",
-		isCreatedFromTheDefaultBranchWithTheUncommittedFilesAndClosesTheList)
+	t.Run("isCreatedFromTheDefaultBranchWithTheUncommittedFiles",
+		isCreatedFromTheDefaultBranchWithTheUncommittedFiles)
 	t.Run("isRefusedWhenTheDefaultBranchIsUnknown", isRefusedWhenTheDefaultBranchIsUnknown)
 	t.Run("needsAName", needsAName)
 	t.Run("showsGitsRefusalInThePopup", showsGitsRefusalInThePopup)
 }
 
-func isCreatedFromTheDefaultBranchWithTheUncommittedFilesAndClosesTheList(t *testing.T) {
+func isCreatedFromTheDefaultBranchWithTheUncommittedFiles(t *testing.T) {
 	model := branchesOf(t, gitrepo.Status{Branch: "fix", Files: twoFiles()}, originMain())
 	model = update(t, model, tea.KeyPressMsg{Code: 'n', Text: "n"})
 	model = typeText(t, model, "feat")
@@ -279,7 +279,7 @@ func showsGitsRefusalInThePopup(t *testing.T) {
 	require.Contains(t, model.popup.err, "already exists")
 }
 
-func TestRemoteOnlyBranchesDropsEachOneALocalBranchShadows(t *testing.T) {
+func TestRemoteOnlyBranchesDropsShadowedOnes(t *testing.T) {
 	local := []gitrepo.Branch{{Name: "main"}, {Name: "fix/y"}}
 	remote := []gitrepo.RemoteBranch{
 		{Ref: "origin/main", Name: "main"},

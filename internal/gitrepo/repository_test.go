@@ -571,7 +571,7 @@ func cloneBehindOther(t *testing.T) (string, string) {
 	return clone, otherClone
 }
 
-func TestFetchBringsTheRemoteCommitsAndPrunesItsDeletedBranches(t *testing.T) {
+func TestFetchPrunesDeletedRemoteBranches(t *testing.T) {
 	remote, clone := pushedClone(t)
 	otherClone := filepath.Join(t.TempDir(), "other")
 	runSteps(t, clone, [][]string{
@@ -596,8 +596,8 @@ func TestFetchBringsTheRemoteCommitsAndPrunesItsDeletedBranches(t *testing.T) {
 func TestABranchMergedAndDeletedOnTheRemote(t *testing.T) {
 	t.Run("hasItsUpstreamGone", hasItsUpstreamGone)
 	t.Run("isMergedIntoTheDefaultBranchUntilItChangesAFile", isMergedIntoTheDefaultBranchUntilItChangesAFile)
-	t.Run("switchesToTheDefaultBranchCreatedFromOriginsSoPullFastForwardsIt",
-		switchesToTheDefaultBranchCreatedFromOriginsSoPullFastForwardsIt)
+	t.Run("switchesToADefaultBranchPullCanFastForward",
+		switchesToADefaultBranchPullCanFastForward)
 }
 
 func hasItsUpstreamGone(t *testing.T) {
@@ -625,7 +625,7 @@ func isMergedIntoTheDefaultBranchUntilItChangesAFile(t *testing.T) {
 	require.False(t, mergedAfter)
 }
 
-func switchesToTheDefaultBranchCreatedFromOriginsSoPullFastForwardsIt(t *testing.T) {
+func switchesToADefaultBranchPullCanFastForward(t *testing.T) {
 	clone, otherClone := mergedAndDeletedOnTheRemote(t)
 	repository := Repository{Dir: clone}
 
@@ -789,16 +789,16 @@ func TestForcePush(t *testing.T) {
 
 func TestAmend(t *testing.T) {
 	t.Run("foldsTheStagedChangesIntoHead", foldsTheStagedChangesIntoHead)
-	t.Run("foldsTheStagedChangesIntoAnOlderCommitAndKeepsUnstagedOnes",
-		foldsTheStagedChangesIntoAnOlderCommitAndKeepsUnstagedOnes)
+	t.Run("foldsTheStagedChangesIntoAnOlderCommit",
+		foldsTheStagedChangesIntoAnOlderCommit)
 	t.Run("undoesTheFixupWhenTheRebaseStops", undoesTheFixupWhenTheRebaseStops)
 	t.Run("refusesACommitWithAMergeAboveIt", refusesACommitWithAMergeAboveIt)
 }
 
 func TestReword(t *testing.T) {
 	t.Run("rewordsHeadAndLeavesTheStagedChangesStaged", rewordsHeadAndLeavesTheStagedChangesStaged)
-	t.Run("rewordsAnOlderCommitAndKeepsTheTreesTheAuthorsAndTheIndex",
-		rewordsAnOlderCommitAndKeepsTheTreesTheAuthorsAndTheIndex)
+	t.Run("rewordsAnOlderCommitKeepingEverythingElse",
+		rewordsAnOlderCommitKeepingEverythingElse)
 	t.Run("signsTheRewrittenCommitsWhenCommitGpgSignIsOn", signsTheRewrittenCommitsWhenCommitGpgSignIsOn)
 }
 
@@ -823,7 +823,7 @@ func rewordsHeadAndLeavesTheStagedChangesStaged(t *testing.T) {
 	require.Equal(t, "b.txt", staged)
 }
 
-func rewordsAnOlderCommitAndKeepsTheTreesTheAuthorsAndTheIndex(t *testing.T) {
+func rewordsAnOlderCommitKeepingEverythingElse(t *testing.T) {
 	clone := repositoryWithHistory(t, []string{"1", "2", "3"})
 	before := identitiesAndTrees(t, clone)
 	writeFile(t, filepath.Join(clone, "b.txt"), "staged\n")
@@ -908,7 +908,7 @@ func foldsTheStagedChangesIntoHead(t *testing.T) {
 	require.Equal(t, parent, parentAfter)
 }
 
-func foldsTheStagedChangesIntoAnOlderCommitAndKeepsUnstagedOnes(t *testing.T) {
+func foldsTheStagedChangesIntoAnOlderCommit(t *testing.T) {
 	clone := repositoryWithHistory(t, []string{"1", "2", "3"})
 	writeFile(t, filepath.Join(clone, "b.txt"), "staged\n")
 	runSteps(t, clone, [][]string{{"-C", clone, "add", "b.txt"}})
@@ -1136,7 +1136,7 @@ func TestGitDirKeepsGitOffARewrittenDotGitFile(t *testing.T) {
 	require.Equal(t, "side", workTreeStatus.Branch)
 }
 
-func TestFilesDiffParsesAsAModifiedFileForTwoFilesInDifferentDirsOutsideARepository(t *testing.T) {
+func TestFilesDiffOutsideARepositoryParsesAsAModifiedFile(t *testing.T) {
 	oldPath := filepath.Join(t.TempDir(), "current.cs")
 	newPath := filepath.Join(t.TempDir(), "current.cs")
 	writeFile(t, oldPath, "a\nb\nc\n")

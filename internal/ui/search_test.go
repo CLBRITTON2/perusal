@@ -7,7 +7,7 @@ import (
 )
 
 func TestSearchHighlight(t *testing.T) {
-	t.Run("mergesOverlappingMatchesAndSanitizesEachRun", mergesOverlappingMatchesAndSanitizesEachRun)
+	t.Run("mergesOverlappingMatches", mergesOverlappingMatches)
 	t.Run("marksTheFirstFitOfEachSubsequenceCharacter", marksTheFirstFitOfEachSubsequenceCharacter)
 }
 
@@ -21,7 +21,7 @@ func marksTheFirstFitOfEachSubsequenceCharacter(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
-func mergesOverlappingMatchesAndSanitizesEachRun(t *testing.T) {
+func mergesOverlappingMatches(t *testing.T) {
 	search, err := compileSearch("wr ra")
 	require.NoError(t, err)
 

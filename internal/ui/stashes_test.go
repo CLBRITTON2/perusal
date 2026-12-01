@@ -15,13 +15,13 @@ import (
 func TestStashPane(t *testing.T) {
 	t.Run("rowsShowTheSummaryThenTheBranchAndAge", rowsShowTheSummaryThenTheBranchAndAge)
 	t.Run("aLoadedStashListsItsFilesUnderIt", aLoadedStashListsItsFilesUnderIt)
-	t.Run("clickingTheFoldedStashPaneOpensItAndARowSelectsIt", clickingTheFoldedStashPaneOpensItAndARowSelectsIt)
+	t.Run("clickingTheFoldedStashPaneOpensIt", clickingTheFoldedStashPaneOpensIt)
 	t.Run("dropKeepsTheSelectionInPlaceAfterTheReload", dropKeepsTheSelectionInPlaceAfterTheReload)
 	t.Run("popNamesTheStashAndReloadsTheStatus", popNamesTheStashAndReloadsTheStatus)
-	t.Run("stashesKeyOpensTheStashPaneAndLoadsTheSelectedDiff", stashesKeyOpensTheStashPaneAndLoadsTheSelectedDiff)
+	t.Run("stashesKeyOpensIt", stashesKeyOpensIt)
 }
 
-func stashesKeyOpensTheStashPaneAndLoadsTheSelectedDiff(t *testing.T) {
+func stashesKeyOpensIt(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Branch: "main"})
 	model = update(t, model, statusMsg{dir: "C:/dev/repo", status: gitrepo.Status{Branch: "main"}, stashes: threeStashes(),
 		loadedAt: stashesLoadedAt()})
@@ -66,7 +66,7 @@ func aLoadedStashListsItsFilesUnderIt(t *testing.T) {
 	require.Equal(t, "1a2b3c4 a.go", title)
 }
 
-func clickingTheFoldedStashPaneOpensItAndARowSelectsIt(t *testing.T) {
+func clickingTheFoldedStashPaneOpensIt(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Branch: "main"})
 	model = update(t, model, statusMsg{dir: "C:/dev/repo", status: gitrepo.Status{Branch: "main"}, stashes: threeStashes(),
 		loadedAt: stashesLoadedAt()})

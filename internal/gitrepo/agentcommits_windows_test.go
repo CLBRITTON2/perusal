@@ -17,7 +17,7 @@ import (
 func TestTakeAgentCommits(t *testing.T) {
 	t.Run("showsTheAgentsCommitAsUnstagedChanges", showsTheAgentsCommitAsUnstagedChanges)
 	t.Run("takesOnlyWhatTheNextCommitChangesAfterTheOwnerCommits", takesOnlyWhatTheNextCommitChangesAfterTheOwnerCommits)
-	t.Run("keepsAFileTheOwnerEditedAndRefusesTheCommit", keepsAFileTheOwnerEditedAndRefusesTheCommit)
+	t.Run("refusesACommitOverAFileTheOwnerEdited", refusesACommitOverAFileTheOwnerEdited)
 	t.Run("skipsTheFetchWhenTheAgentsHeadIsTaken", skipsTheFetchWhenTheAgentsHeadIsTaken)
 	t.Run("refusesACommitNamingAPathInDotGit", refusesACommitNamingAPathInDotGit)
 	t.Run("refusesACommitWritingOverMaximumTakenBytes", refusesACommitWritingOverMaximumTakenBytes)
@@ -38,11 +38,11 @@ func refusesACommitWritingOverMaximumTakenBytes(t *testing.T) {
 }
 
 func TestAddWorkTreeFromAgent(t *testing.T) {
-	t.Run("addsTheAgentsBranchAtWhereItLeftOriginsDefaultBranch", addsTheAgentsBranchAtWhereItLeftOriginsDefaultBranch)
+	t.Run("addsTheAgentsBranchAtItsBase", addsTheAgentsBranchAtItsBase)
 	t.Run("refusesADetachedHead", refusesADetachedHead)
 }
 
-func addsTheAgentsBranchAtWhereItLeftOriginsDefaultBranch(t *testing.T) {
+func addsTheAgentsBranchAtItsBase(t *testing.T) {
 	owner, agent := ownerAndAgentClonesOfOrigin(t)
 	branchPoint := revParse(t, agent, "HEAD")
 	runSteps(t, agent, [][]string{{"switch", "--create", "claude/x"}})
@@ -150,7 +150,7 @@ func takesOnlyWhatTheNextCommitChangesAfterTheOwnerCommits(t *testing.T) {
 	assertChangedFiles(t, owner, []FileStatus{{Path: "b.txt", IndexStatus: ' ', WorktreeStatus: 'M'}})
 }
 
-func keepsAFileTheOwnerEditedAndRefusesTheCommit(t *testing.T) {
+func refusesACommitOverAFileTheOwnerEdited(t *testing.T) {
 	owner, agent := ownerAndAgentCopies(t)
 	writeFile(t, filepath.Join(agent, "a.txt"), "agent\n")
 	commitAll(t, agent, "First")

@@ -25,12 +25,12 @@ func TestFocusSwitch(t *testing.T) {
 	t.Run("rejectionClearsTheReviewAndThePopup", rejectionClearsTheReviewAndThePopup)
 	t.Run("refocusingTheSameRepositoryKeepsTheSelection", refocusingTheSameRepositoryKeepsTheSelection)
 	t.Run("opensTheFirstFocusedRepositoryWithUncommittedChanges", opensTheFirstFocusedRepositoryWithUncommittedChanges)
-	t.Run("aFocusThatStillNamesTheReviewedRepositoryKeepsItAndShowsTheRefusals",
-		aFocusThatStillNamesTheReviewedRepositoryKeepsItAndShowsTheRefusals)
+	t.Run("aFocusStillNamingTheReviewedRepositoryKeepsIt",
+		aFocusStillNamingTheReviewedRepositoryKeepsIt)
 	t.Run("aFocusWithADifferentFirstRepositoryPicksAgain", aFocusWithADifferentFirstRepositoryPicksAgain)
 }
 
-func TestTheOverviewListsTheFocusedRepositoriesFirstAndMarksThem(t *testing.T) {
+func TestTheOverviewListsTheFocusedRepositoriesFirst(t *testing.T) {
 	model := focusOnSeveral(t, map[string]bool{"C:/dev/cwd": false, "C:/dev/first": true, "C:/dev/second": false})
 	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
 
@@ -126,7 +126,7 @@ func opensTheFirstFocusedRepositoryWithUncommittedChanges(t *testing.T) {
 	require.Equal(t, "C:/dev/second", model.repository.Dir)
 }
 
-func aFocusThatStillNamesTheReviewedRepositoryKeepsItAndShowsTheRefusals(t *testing.T) {
+func aFocusStillNamingTheReviewedRepositoryKeepsIt(t *testing.T) {
 	model := focusOnSeveral(t, map[string]bool{"C:/dev/cwd": false, "C:/dev/first": true, "C:/dev/second": false})
 
 	model = update(t, model, focus.Focus{
@@ -160,7 +160,7 @@ func focusOnSeveral(t *testing.T, uncommitted map[string]bool) Model {
 	return update(t, model, uncommittedMsg{focused: focused, uncommitted: uncommitted})
 }
 
-func TestEnterInTheOverviewReviewsTheSelectedRepositoryAndKeepsTheFocus(t *testing.T) {
+func TestEnterInTheOverviewReviewsTheSelectedRepository(t *testing.T) {
 	model := focusOnSeveral(t, map[string]bool{"C:/dev/cwd": false, "C:/dev/first": true, "C:/dev/second": false})
 	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
 	model = update(t, model, overviewMsg{rows: []overviewRow{
@@ -179,7 +179,7 @@ func TestEnterInTheOverviewReviewsTheSelectedRepositoryAndKeepsTheFocus(t *testi
 	require.Len(t, model.focused, 3)
 }
 
-func TestARefusedRepositoryIsAMutedRowWithItsSummaryAndEnterShowsTheReason(t *testing.T) {
+func TestEnterOnARefusedOverviewRowShowsWhy(t *testing.T) {
 	list := func(context.Context) (focus.Found, error) {
 		return focus.Found{Repositories: []focus.FoundRepository{}, Refusals: []focus.FoundRefusal{
 			{RelativePath: "notes", Err: fmt.Errorf("list C:/dev/notes: %w", fs.ErrPermission)},
@@ -207,13 +207,13 @@ func TestARefusedRepositoryIsAMutedRowWithItsSummaryAndEnterShowsTheReason(t *te
 }
 
 func TestPullInTheOverview(t *testing.T) {
-	t.Run("theRowShowsPullingUntilThePulledRowReplacesIt", theRowShowsPullingUntilThePulledRowReplacesIt)
+	t.Run("theRowShowsPullingUntilItsResult", theRowShowsPullingUntilItsResult)
 	t.Run("aRowWithNoUpstreamIsNotPulled", aRowWithNoUpstreamIsNotPulled)
 	t.Run("aRowWhoseUpstreamWasDeletedIsExplained", aRowWhoseUpstreamWasDeletedIsExplained)
 	t.Run("aFinishedRowIsSwitchedThoughItTracksNoUpstream", aFinishedRowIsSwitchedThoughItTracksNoUpstream)
 }
 
-func theRowShowsPullingUntilThePulledRowReplacesIt(t *testing.T) {
+func theRowShowsPullingUntilItsResult(t *testing.T) {
 	model := overviewWithTwoRepositories(t)
 	next, cmd := model.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
 	model = asModel(t, next)
@@ -356,12 +356,12 @@ func aBranchWithNoUpstreamIsPublished(t *testing.T) {
 }
 
 func TestCherryPickInTheOverview(t *testing.T) {
-	t.Run("cherryPickOffersTheWorkTreesBranchOntoItsMainClonesDefaultBranch",
-		cherryPickOffersTheWorkTreesBranchOntoItsMainClonesDefaultBranch)
+	t.Run("cherryPickOffersTheBranchOntoTheDefaultBranch",
+		cherryPickOffersTheBranchOntoTheDefaultBranch)
 	t.Run("cherryPickRefusesAMainClone", cherryPickRefusesAMainClone)
 }
 
-func cherryPickOffersTheWorkTreesBranchOntoItsMainClonesDefaultBranch(t *testing.T) {
+func cherryPickOffersTheBranchOntoTheDefaultBranch(t *testing.T) {
 	model := overviewWithTwoRepositories(t)
 	model = update(t, model, overviewMsg{rows: []overviewRow{
 		repositoryRow{
@@ -609,13 +609,13 @@ func clickingBelowTheLastOverviewRowKeepsTheSelection(t *testing.T) {
 }
 
 func TestOverviewFilter(t *testing.T) {
-	t.Run("keepsTheRowsHoldingTheQuerysCharactersInOrderAndTitlesIt",
-		keepsTheRowsHoldingTheQuerysCharactersInOrderAndTitlesIt)
+	t.Run("keepsTheRowsHoldingTheQuerysCharactersInOrder",
+		keepsTheRowsHoldingTheQuerysCharactersInOrder)
 	t.Run("everyWordMustMatchThePathOrTheBranch", everyWordMustMatchThePathOrTheBranch)
 	t.Run("anUppercaseLetterMakesTheWordCaseSensitive", anUppercaseLetterMakesTheWordCaseSensitive)
-	t.Run("arrowsMoveTheSelectionWhileTypingAndJTypesALetter", arrowsMoveTheSelectionWhileTypingAndJTypesALetter)
+	t.Run("arrowsMoveTheSelectionWhileTyping", arrowsMoveTheSelectionWhileTyping)
 	t.Run("aPasteFiltersTheRows", aPasteFiltersTheRows)
-	t.Run("deleteActsOnTheFilteredRowAndTheReloadStaysFiltered", deleteActsOnTheFilteredRowAndTheReloadStaysFiltered)
+	t.Run("deleteActsOnTheFilteredRow", deleteActsOnTheFilteredRow)
 	t.Run("aRowFillingInMatchesOnItsBranch", aRowFillingInMatchesOnItsBranch)
 	t.Run("aHiddenPendingRowThatFailsIsSkipped", aHiddenPendingRowThatFailsIsSkipped)
 	t.Run("theFooterShowsTheQueryWhileTypingThenTheOverviewKeys", theFooterShowsTheQueryWhileTypingThenTheOverviewKeys)
@@ -628,7 +628,7 @@ func TestOverviewFilter(t *testing.T) {
 	t.Run("fetchAllFetchesTheRowsTheFilterHides", fetchAllFetchesTheRowsTheFilterHides)
 }
 
-func keepsTheRowsHoldingTheQuerysCharactersInOrderAndTitlesIt(t *testing.T) {
+func keepsTheRowsHoldingTheQuerysCharactersInOrder(t *testing.T) {
 	overview := overviewOfWorkTrees(t)
 
 	model := typeText(t, overview, "/dwfix")
@@ -669,7 +669,7 @@ func anUppercaseLetterMakesTheWordCaseSensitive(t *testing.T) {
 	require.Equal(t, want, lines)
 }
 
-func arrowsMoveTheSelectionWhileTypingAndJTypesALetter(t *testing.T) {
+func arrowsMoveTheSelectionWhileTyping(t *testing.T) {
 	overview := overviewOfWorkTrees(t)
 	model := typeText(t, overview, "/fix")
 
@@ -712,7 +712,7 @@ func aPasteIntoTheSearchFiltersTheLog(t *testing.T) {
 	require.Equal(t, []treeRow{{commit: 1, file: commitRow}}, rows)
 }
 
-func deleteActsOnTheFilteredRowAndTheReloadStaysFiltered(t *testing.T) {
+func deleteActsOnTheFilteredRow(t *testing.T) {
 	overview := overviewOfWorkTrees(t)
 	model := typeText(t, overview, "/fix")
 	model = update(t, model, tea.KeyPressMsg{Code: tea.KeyDown})
@@ -905,8 +905,8 @@ func TestOverviewWork(t *testing.T) {
 	t.Run("sortKeepsTheSelectedRow", sortKeepsTheSelectedRow)
 	t.Run("aRowGainingWorkAfterTheSortStaysInPlace", aRowGainingWorkAfterTheSortStaysInPlace)
 	t.Run("refreshKeepsTheSortedOrder", refreshKeepsTheSortedOrder)
-	t.Run("refreshListsNewRowsByPathAfterTheListedOnesAndDropsGoneOnes",
-		refreshListsNewRowsByPathAfterTheListedOnesAndDropsGoneOnes)
+	t.Run("refreshAppendsNewRowsByPath",
+		refreshAppendsNewRowsByPath)
 	t.Run("reopeningTheOverviewListsTheFocusedRowsThenByPath", reopeningTheOverviewListsTheFocusedRowsThenByPath)
 	t.Run("reopeningAfterASortKeepsTheOrderUntilTheLastPendingRowLoads",
 		reopeningAfterASortKeepsTheOrderUntilTheLastPendingRowLoads)
@@ -918,8 +918,8 @@ func TestOverviewWork(t *testing.T) {
 	t.Run("aRowGainingWorkAfterTheSortOnTheLastLoadStaysInPlace",
 		aRowGainingWorkAfterTheSortOnTheLastLoadStaysInPlace)
 	t.Run("refreshAfterTheSortOnTheLastLoadKeepsTheOrder", refreshAfterTheSortOnTheLastLoadKeepsTheOrder)
-	t.Run("hideLeavesTheFocusedPendingAndWorkRowsAndRetitlesThePane",
-		hideLeavesTheFocusedPendingAndWorkRowsAndRetitlesThePane)
+	t.Run("hideLeavesTheFocusedPendingAndWorkRows",
+		hideLeavesTheFocusedPendingAndWorkRows)
 	t.Run("hideAgainShowsEveryRow", hideAgainShowsEveryRow)
 	t.Run("hideMovesTheSelectionToTheNearestRowLeft", hideMovesTheSelectionToTheNearestRowLeft)
 	t.Run("aRowReloadedIntoNoWorkLeavesWhileHiding", aRowReloadedIntoNoWorkLeavesWhileHiding)
@@ -979,7 +979,7 @@ func refreshKeepsTheSortedOrder(t *testing.T) {
 	require.Equal(t, want, paths)
 }
 
-func refreshListsNewRowsByPathAfterTheListedOnesAndDropsGoneOnes(t *testing.T) {
+func refreshAppendsNewRowsByPath(t *testing.T) {
 	model := overviewWithWork(t)
 	model = update(t, model, tea.KeyPressMsg{Code: 's', Text: "s"})
 	model = update(t, model, tea.KeyPressMsg{Code: 'r', Text: "r"})
@@ -1112,7 +1112,7 @@ func pendingRowsWithWork() []overviewRow {
 	return rows
 }
 
-func hideLeavesTheFocusedPendingAndWorkRowsAndRetitlesThePane(t *testing.T) {
+func hideLeavesTheFocusedPendingAndWorkRows(t *testing.T) {
 	model := overviewWithWork(t)
 	shownFooter := plainFooter(model)
 
@@ -1417,24 +1417,30 @@ func TestNSkipsAChangeAlreadyAtTheTopOfTheScreen(t *testing.T) {
 	require.Equal(t, 57, topLine, "want three lines above the change at 60")
 }
 
-func TestTheFooterFitsAndQuestionMarkListsEveryKey(t *testing.T) {
+func TestTheFooterFitsWithItsKeyListHint(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
+
 	footer := plainFooter(model)
+
+	require.NotContains(t, footer, "…")
+	require.Contains(t, footer, "? all keys")
+}
+
+func TestQuestionMarkListsEveryKey(t *testing.T) {
+	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
 
 	model = update(t, model, tea.KeyPressMsg{Code: '?', Text: "?"})
 	renderedKeyList := model.renderKeyListPopup()
 	keyList := ansi.Strip(renderedKeyList)
 	model = update(t, model, tea.KeyPressMsg{Code: tea.KeyEscape})
 
-	require.NotContains(t, footer, "…")
-	require.Contains(t, footer, "? all keys")
 	for _, want := range []string{"discard", "next change", "unified", "overview", "quit"} {
 		require.Contains(t, keyList, want)
 	}
 	require.Equal(t, noPopup, model.popup.kind)
 }
 
-func TestATakeFailureStaysInTheFooterAcrossKeysAndFocusSwitchesUntilItClears(t *testing.T) {
+func TestATakeFailureStaysInTheFooterUntilItClears(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Files: unstagedFiles()})
 	model = update(t, model, tea.BlurMsg{})
 	model = update(t, model, TakeFailure{Reason: "claude/settings.json would be overwritten"})
@@ -1535,13 +1541,13 @@ func findNothing(context.Context) (focus.Found, error) {
 }
 
 func TestHeaderNamesLocationAndCountsBranchesAndWorkTrees(t *testing.T) {
-	t.Run("theMainWorkTreeHeaderNamesTheCloneAndCountsRemoteBranches",
-		theMainWorkTreeHeaderNamesTheCloneAndCountsRemoteBranches)
-	t.Run("aLinkedWorkTreeHeaderNamesItsPathAndOmitsRemoteBranches",
-		aLinkedWorkTreeHeaderNamesItsPathAndOmitsRemoteBranches)
+	t.Run("theMainWorkTreeNamesTheCloneAndCountsRemoteBranches",
+		theMainWorkTreeNamesTheCloneAndCountsRemoteBranches)
+	t.Run("aLinkedWorkTreeNamesItsPathAndOmitsRemoteBranches",
+		aLinkedWorkTreeNamesItsPathAndOmitsRemoteBranches)
 }
 
-func theMainWorkTreeHeaderNamesTheCloneAndCountsRemoteBranches(t *testing.T) {
+func theMainWorkTreeNamesTheCloneAndCountsRemoteBranches(t *testing.T) {
 	header := headerReviewing(t, "C:/dev/repo", 37)
 
 	trimmed := strings.TrimRight(header, " ")
@@ -1551,7 +1557,7 @@ func theMainWorkTreeHeaderNamesTheCloneAndCountsRemoteBranches(t *testing.T) {
 	require.True(t, endsWithCounts, header)
 }
 
-func aLinkedWorkTreeHeaderNamesItsPathAndOmitsRemoteBranches(t *testing.T) {
+func aLinkedWorkTreeNamesItsPathAndOmitsRemoteBranches(t *testing.T) {
 	header := headerReviewing(t, "C:/dev/worktrees/repo/side", 0)
 
 	trimmed := strings.TrimRight(header, " ")
@@ -1585,12 +1591,12 @@ func reviewingRepository(t *testing.T, status gitrepo.Status) Model {
 }
 
 func TestAFocusChangeWhilePerusalsTerminalHasFocus(t *testing.T) {
-	t.Run("waitsWhileOnlyADiffIsOpenAndTheHeaderNamesIt", waitsWhileOnlyADiffIsOpenAndTheHeaderNamesIt)
-	t.Run("appliesOnBlurAndClosesTheCommitPopupAndItsDraft", appliesOnBlurAndClosesTheCommitPopupAndItsDraft)
+	t.Run("waitsWhileOnlyADiffIsOpen", waitsWhileOnlyADiffIsOpen)
+	t.Run("appliesOnBlur", appliesOnBlur)
 	t.Run("appliesAtOnceWhileBlurredAcrossSwitches", appliesAtOnceWhileBlurredAcrossSwitches)
 	t.Run("waitsAgainOnceTheTerminalRegainsFocus", waitsAgainOnceTheTerminalRegainsFocus)
 	t.Run("appliesOnlyTheNewestOne", appliesOnlyTheNewestOne)
-	t.Run("aRejectionWaitsAsRefusedAndShowsItsReasonOnlyOnBlur", aRejectionWaitsAsRefusedAndShowsItsReasonOnlyOnBlur)
+	t.Run("aRejectionShowsItsReasonOnlyOnBlur", aRejectionShowsItsReasonOnlyOnBlur)
 	t.Run("aFocusAfterAWaitingRejectionReplacesIt", aFocusAfterAWaitingRejectionReplacesIt)
 	t.Run("isDroppedByEnterOnAnotherRepositoryInTheOverview", isDroppedByEnterOnAnotherRepositoryInTheOverview)
 }
@@ -1603,7 +1609,7 @@ func TestTheViewAsksTheTerminalToReportFocusAndBlur(t *testing.T) {
 	require.True(t, view.ReportFocus)
 }
 
-func waitsWhileOnlyADiffIsOpenAndTheHeaderNamesIt(t *testing.T) {
+func waitsWhileOnlyADiffIsOpen(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Files: unstagedFiles()})
 
 	model = update(t, model, focusOnOne("C:/dev/other"))
@@ -1615,7 +1621,7 @@ func waitsWhileOnlyADiffIsOpenAndTheHeaderNamesIt(t *testing.T) {
 	require.True(t, namesNextFocus, header)
 }
 
-func appliesOnBlurAndClosesTheCommitPopupAndItsDraft(t *testing.T) {
+func appliesOnBlur(t *testing.T) {
 	model := typingCommitDraft(t, "fix")
 	model = update(t, model, focusOnOne("C:/dev/other"))
 	waiting := model
@@ -1668,7 +1674,7 @@ func appliesOnlyTheNewestOne(t *testing.T) {
 	require.Equal(t, "C:/dev/second", model.repository.Dir)
 }
 
-func aRejectionWaitsAsRefusedAndShowsItsReasonOnlyOnBlur(t *testing.T) {
+func aRejectionShowsItsReasonOnlyOnBlur(t *testing.T) {
 	model := typingCommitDraft(t, "fix")
 	model = update(t, model, FocusRejection{Reason: "outside the dev directory"})
 	waiting := model
@@ -1718,7 +1724,7 @@ func isDroppedByEnterOnAnotherRepositoryInTheOverview(t *testing.T) {
 	require.NotContains(t, header, "next focus")
 }
 
-func TestAFocusThatKeepsTheReviewedRepositoryAppliesAtOnceAndDropsAWaitingRejection(t *testing.T) {
+func TestAFocusKeepingTheReviewedRepositoryAppliesAtOnce(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
 	model = update(t, model, FocusRejection{Reason: "outside the dev directory"})
 
@@ -1743,7 +1749,7 @@ func unstagedFiles() []gitrepo.FileStatus {
 	return []gitrepo.FileStatus{{Path: "a.go", IndexStatus: ' ', WorktreeStatus: 'M'}}
 }
 
-func TestFullscreenDiffCoversTheListsSoAClickThereSelectsNothing(t *testing.T) {
+func TestAClickUnderTheFullscreenDiffSelectsNothing(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
 
 	model = update(t, model, tea.KeyPressMsg{Code: 'd', Text: "d"})
@@ -1783,7 +1789,7 @@ func pressPush(t *testing.T, status gitrepo.Status) Model {
 	return update(t, model, tea.KeyPressMsg{Code: 'P', Text: "P"})
 }
 
-func TestRightClickingAnOlderPushedCommitOffersToAmendItWithAForcePushWarning(t *testing.T) {
+func TestAmendingAnOlderPushedCommitWarnsOfAForcePush(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{
 		Branch: "fix", Tracking: gitrepo.Tracking{Upstream: "origin/fix", Ahead: 1}, Files: twoFiles(), HasCommits: true,
 	})

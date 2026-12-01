@@ -97,13 +97,13 @@ func TestEnterOnABranchInAnotherWorkTreeReviewsThatWorkTree(t *testing.T) {
 }
 
 func TestMissingWorkTreeOffer(t *testing.T) {
-	t.Run("cCreatesTheOfferedWorkTreeWithItsBaseAndItIsNotMadeAgainThisRun", cCreatesTheOfferedWorkTreeWithItsBaseAndItIsNotMadeAgainThisRun)
+	t.Run("cCreatesTheWorkTreeFromItsBase", cCreatesTheWorkTreeFromItsBase)
 	t.Run("enterLeavesTheOfferOpenWithoutCreating", enterLeavesTheOfferOpenWithoutCreating)
-	t.Run("escClosesTheOfferAndItIsNotMadeAgainThisRun", escClosesTheOfferAndItIsNotMadeAgainThisRun)
-	t.Run("anOfferARepositorySwitchClosedIsMadeAgainOnTheNextPoll", anOfferARepositorySwitchClosedIsMadeAgainOnTheNextPoll)
+	t.Run("escEndsTheOfferForThisRun", escEndsTheOfferForThisRun)
+	t.Run("aRepositorySwitchReopensTheOffer", aRepositorySwitchReopensTheOffer)
 }
 
-func anOfferARepositorySwitchClosedIsMadeAgainOnTheNextPoll(t *testing.T) {
+func aRepositorySwitchReopensTheOffer(t *testing.T) {
 	model := offeringMissingWorkTree(t, refuseToCreate)
 
 	model = update(t, model, focus.Focus{Repositories: []gitrepo.Repository{{Dir: "C:/dev/other"}}, Refusals: []error{},
@@ -116,7 +116,7 @@ func anOfferARepositorySwitchClosedIsMadeAgainOnTheNextPoll(t *testing.T) {
 	require.Contains(t, plainConfirmPopup(model), "create worktree worktrees/repo/claude-x")
 }
 
-func cCreatesTheOfferedWorkTreeWithItsBaseAndItIsNotMadeAgainThisRun(t *testing.T) {
+func cCreatesTheWorkTreeFromItsBase(t *testing.T) {
 	created := []string{}
 	model := offeringMissingWorkTree(t, func(_ context.Context, missing focus.MissingWorkTree) (string, error) {
 		created = append(created, missing.Dir)
@@ -148,7 +148,7 @@ func enterLeavesTheOfferOpenWithoutCreating(t *testing.T) {
 	require.False(t, model.popup.running)
 }
 
-func escClosesTheOfferAndItIsNotMadeAgainThisRun(t *testing.T) {
+func escEndsTheOfferForThisRun(t *testing.T) {
 	model := offeringMissingWorkTree(t, refuseToCreate)
 
 	model = update(t, model, tea.KeyPressMsg{Code: tea.KeyEscape})
@@ -221,7 +221,7 @@ func TestDeleteWorkTree(t *testing.T) {
 	t.Run("anUnmergedWorkTreeWarnsAndNamesTheAgentsCopy", anUnmergedWorkTreeWarnsAndNamesTheAgentsCopy)
 	t.Run("aMergedWorkTreeWithNoAgentCopySaysItIsInTheDefaultBranch",
 		aMergedWorkTreeWithNoAgentCopySaysItIsInTheDefaultBranch)
-	t.Run("aFailedAgentRemoveStopsTheDeleteAndShowsGitsOutput", aFailedAgentRemoveStopsTheDeleteAndShowsGitsOutput)
+	t.Run("aFailedAgentRemoveStopsTheDelete", aFailedAgentRemoveStopsTheDelete)
 	t.Run("aDeleteClosesThePopupAndReloadsTheList", aDeleteClosesThePopupAndReloadsTheList)
 	t.Run("refusesTheMainWorkTreeWithoutRunningGit", refusesTheMainWorkTreeWithoutRunningGit)
 	t.Run("refusesTheWorkTreeUnderReviewWithoutRunningGit", refusesTheWorkTreeUnderReviewWithoutRunningGit)
@@ -234,8 +234,8 @@ func TestDeleteWorkTree(t *testing.T) {
 	t.Run("refusesTheAgentsCopyOnAnotherBranch", refusesTheAgentsCopyOnAnotherBranch)
 	t.Run("refusesAgentCommitsPerusalHasNotTaken", refusesAgentCommitsPerusalHasNotTaken)
 	t.Run("dropsACheckForThePreviousRepository", dropsACheckForThePreviousRepository)
-	t.Run("dropsACheckThatArrivesAfterTheWorkTreesScreenClosed", dropsACheckThatArrivesAfterTheWorkTreesScreenClosed)
-	t.Run("dropsACheckThatArrivesWhileAPopupIsOpen", dropsACheckThatArrivesWhileAPopupIsOpen)
+	t.Run("dropsACheckAfterTheListCloses", dropsACheckAfterTheListCloses)
+	t.Run("dropsACheckWhileAPopupIsOpen", dropsACheckWhileAPopupIsOpen)
 }
 
 func refusesTheMainWorkTreeWithoutRunningGit(t *testing.T) {
@@ -368,7 +368,7 @@ func dropsACheckForThePreviousRepository(t *testing.T) {
 	require.Empty(t, model.footer.text)
 }
 
-func dropsACheckThatArrivesAfterTheWorkTreesScreenClosed(t *testing.T) {
+func dropsACheckAfterTheListCloses(t *testing.T) {
 	workTrees := workTreesOf(t)
 	model := selectRow(t, workTrees, 1)
 	model.mode = modeBrowsing
@@ -380,7 +380,7 @@ func dropsACheckThatArrivesAfterTheWorkTreesScreenClosed(t *testing.T) {
 	require.Empty(t, model.footer.text)
 }
 
-func dropsACheckThatArrivesWhileAPopupIsOpen(t *testing.T) {
+func dropsACheckWhileAPopupIsOpen(t *testing.T) {
 	workTrees := workTreesOf(t)
 	model := selectRow(t, workTrees, 1)
 	model.popup.kind = confirmPopup
@@ -419,7 +419,7 @@ func aMergedWorkTreeWithNoAgentCopySaysItIsInTheDefaultBranch(t *testing.T) {
 	require.Equal(t, want, model.popup.confirmation.lines)
 }
 
-func aFailedAgentRemoveStopsTheDeleteAndShowsGitsOutput(t *testing.T) {
+func aFailedAgentRemoveStopsTheDelete(t *testing.T) {
 	ownerClones := []string{}
 	check := repoSideDeleteCheck(func(_ context.Context, ownerClone string, _ gitrepo.AgentWorkTree) error {
 		ownerClones = append(ownerClones, ownerClone)

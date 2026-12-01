@@ -53,8 +53,8 @@ func TestSession(t *testing.T) {
 			t.Run("waitForChangedDirsReturnsTheLinkedWorkTreeWhoseBranchMovedInItsClone", func(t *testing.T) {
 				waitForChangedDirsReturnsTheLinkedWorkTreeWhoseBranchMovedInItsClone(t, shellName)
 			})
-			t.Run("waitForChangedDirsReturnsNoDirWhenABranchNoDirHasCheckedOutMoves", func(t *testing.T) {
-				waitForChangedDirsReturnsNoDirWhenABranchNoDirHasCheckedOutMoves(t, shellName)
+			t.Run("waitForChangedDirsIgnoresABranchNoDirHasCheckedOut", func(t *testing.T) {
+				waitForChangedDirsIgnoresABranchNoDirHasCheckedOut(t, shellName)
 			})
 		})
 	}
@@ -143,7 +143,7 @@ func waitForChangedDirsReturnsTheLinkedWorkTreeWhoseBranchMovedInItsClone(t *tes
 	require.Equal(t, []string{sideWorkTree}, changedDirs)
 }
 
-func waitForChangedDirsReturnsNoDirWhenABranchNoDirHasCheckedOutMoves(t *testing.T, shellName string) {
+func waitForChangedDirsIgnoresABranchNoDirHasCheckedOut(t *testing.T, shellName string) {
 	session := localSession(t, shellName)
 	clone, sideWorkTree := cloneWithSideWorkTree(t)
 	dirs := []string{clone, sideWorkTree}
