@@ -73,11 +73,13 @@ const (
 )
 
 // confirmation is a confirm popup's text and the git run its confirmKey starts, both fixed when the popup opens.
+// offeredAgentDir is the AgentDir of the missing worktree a work tree offer asks about, empty for any other popup.
 type confirmation struct {
-	lines       []string
-	confirmKey  key.Binding
-	run         tea.Cmd
-	runningText string
+	lines           []string
+	confirmKey      key.Binding
+	run             tea.Cmd
+	runningText     string
+	offeredAgentDir string
 }
 
 // rewording is a reword popup's commit and lines, and the commit popup's text it puts back when it closes.
@@ -174,7 +176,7 @@ type Model struct {
 	waitingFocus *focusChange
 	// terminalFocused starts true, since the user just started perusal in its terminal.
 	terminalFocused bool
-	// missingWorkTrees are the ones the focus named. askedWorkTrees holds the AgentDir of each one offered this run.
+	// missingWorkTrees are the ones the focus named. askedWorkTrees holds the AgentDir of each one answered this run.
 	missingWorkTrees []focus.MissingWorkTree
 	askedWorkTrees   map[string]bool
 
@@ -1020,8 +1022,9 @@ func (m Model) updateConfirmPopup(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	switch {
 	case key.Matches(msg, cancelKey):
-		return m.withPopupClosed(), nil
+		return m.withWorkTreeOfferAnswered().withPopupClosed(), nil
 	case key.Matches(msg, m.popup.confirmation.confirmKey):
+		m = m.withWorkTreeOfferAnswered()
 		m.popup.running = true
 		m.popup.err = ""
 		return m, m.popup.confirmation.run

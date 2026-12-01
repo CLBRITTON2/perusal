@@ -97,12 +97,26 @@ func TestEnterOnABranchInAnotherWorkTreeReviewsThatWorkTree(t *testing.T) {
 }
 
 func TestMissingWorkTreeOffer(t *testing.T) {
-	t.Run("cCreatesTheOfferedWorkTreeAndClosesThePopupWithItsBase", cCreatesTheOfferedWorkTreeAndClosesThePopupWithItsBase)
+	t.Run("cCreatesTheOfferedWorkTreeWithItsBaseAndItIsNotMadeAgainThisRun", cCreatesTheOfferedWorkTreeWithItsBaseAndItIsNotMadeAgainThisRun)
 	t.Run("enterLeavesTheOfferOpenWithoutCreating", enterLeavesTheOfferOpenWithoutCreating)
 	t.Run("escClosesTheOfferAndItIsNotMadeAgainThisRun", escClosesTheOfferAndItIsNotMadeAgainThisRun)
+	t.Run("anOfferARepositorySwitchClosedIsMadeAgainOnTheNextPoll", anOfferARepositorySwitchClosedIsMadeAgainOnTheNextPoll)
 }
 
-func cCreatesTheOfferedWorkTreeAndClosesThePopupWithItsBase(t *testing.T) {
+func anOfferARepositorySwitchClosedIsMadeAgainOnTheNextPoll(t *testing.T) {
+	model := offeringMissingWorkTree(t, refuseToCreate)
+
+	model = update(t, model, focus.Focus{Repositories: []gitrepo.Repository{{Dir: "C:/dev/other"}}, Refusals: []error{},
+		MissingWorkTrees: []focus.MissingWorkTree{missingClaudeX()}})
+	closedBySwitch := model.popup.kind
+	model = update(t, model, pollTickMsg{})
+
+	require.Equal(t, noPopup, closedBySwitch)
+	require.Equal(t, confirmPopup, model.popup.kind)
+	require.Contains(t, plainConfirmPopup(model), "create worktree worktrees/repo/claude-x")
+}
+
+func cCreatesTheOfferedWorkTreeWithItsBaseAndItIsNotMadeAgainThisRun(t *testing.T) {
 	created := []string{}
 	model := offeringMissingWorkTree(t, func(_ context.Context, missing focus.MissingWorkTree) (string, error) {
 		created = append(created, missing.Dir)
@@ -114,11 +128,13 @@ func cCreatesTheOfferedWorkTreeAndClosesThePopupWithItsBase(t *testing.T) {
 	model = asModel(t, next)
 	createdMsg := creating()
 	model = update(t, model, createdMsg)
+	footer := model.footer.text
+	model = update(t, model, pollTickMsg{})
 
 	require.Contains(t, popup, "create worktree worktrees/repo/claude-x")
 	require.Equal(t, []string{"C:/dev/worktrees/repo/claude-x"}, created)
+	require.Equal(t, "created worktree worktrees/repo/claude-x at 0123456", footer)
 	require.Equal(t, noPopup, model.popup.kind)
-	require.Equal(t, "created worktree worktrees/repo/claude-x at 0123456", model.footer.text)
 }
 
 func enterLeavesTheOfferOpenWithoutCreating(t *testing.T) {

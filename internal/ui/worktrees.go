@@ -42,8 +42,9 @@ func (r workTreeCreateRequest) create() tea.Msg {
 	return popupResult(r.missing.Dir, nil, "created worktree "+r.missing.RelativePath+" at "+base[:7])
 }
 
-// withWorkTreeOffer asks about the first missing worktree not asked about yet, once per run, so an agent naming
-// worktrees cannot keep the popup up. It waits while another popup or the search is open.
+// withWorkTreeOffer asks about the first missing worktree not answered yet. An offer closed without an answer, as by
+// a repository switch, is asked again, and an answered one is not asked again this run, so an agent naming worktrees
+// cannot keep the popup up. It waits while another popup or the search is open.
 func (m Model) withWorkTreeOffer() Model {
 	if m.createWorkTree == nil || m.popup.kind != noPopup || m.mode == modeSearching {
 		return m
@@ -52,19 +53,27 @@ func (m Model) withWorkTreeOffer() Model {
 		if m.askedWorkTrees[missing.AgentDir] {
 			continue
 		}
-		m.askedWorkTrees = maps.Clone(m.askedWorkTrees)
-		m.askedWorkTrees[missing.AgentDir] = true
 		return m.withConfirmation(missing.Dir, confirmation{
 			lines: []string{
 				titleStyle.Render("create worktree " + sanitizeText(missing.RelativePath)),
 				textStyle.Render("the agent's VM has this worktree and this machine doesn't"),
 				textStyle.Render("the new branch starts where the agent's branch split off origin's default branch"),
 			},
-			confirmKey:  confirmCreateKey,
-			run:         workTreeCreateRequest{createWorkTree: m.createWorkTree, missing: missing}.create,
-			runningText: "creating...",
+			confirmKey:      confirmCreateKey,
+			run:             workTreeCreateRequest{createWorkTree: m.createWorkTree, missing: missing}.create,
+			runningText:     "creating...",
+			offeredAgentDir: missing.AgentDir,
 		})
 	}
+	return m
+}
+
+func (m Model) withWorkTreeOfferAnswered() Model {
+	if m.popup.confirmation.offeredAgentDir == "" {
+		return m
+	}
+	m.askedWorkTrees = maps.Clone(m.askedWorkTrees)
+	m.askedWorkTrees[m.popup.confirmation.offeredAgentDir] = true
 	return m
 }
 

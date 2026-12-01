@@ -68,24 +68,26 @@ func follow(rules focus.Rules) (followErr error) {
 		}
 		results = watched
 	} else {
-		session := agenthost.NewSession(rules.AgentHost)
+		pollSession := agenthost.NewSession(rules.AgentHost)
+		// The poll holds its session through each wait for a change, so a popup on its own session answers at once.
+		popupSession := agenthost.NewSession(rules.AgentHost)
 		defer func() {
 			// The poll's Run returns once ctx ends, so Close does not wait on it.
 			cancel()
-			followErr = errors.Join(followErr, session.Close())
+			followErr = errors.Join(followErr, pollSession.Close(), popupSession.Close())
 		}()
-		results, takeFailures, ownerStateFailures = focus.FollowAgentHost(ctx, rules, session, agentHostWaitTimeout,
-			ui.ReadOwnerWorkTree)
+		results, takeFailures, ownerStateFailures = focus.FollowAgentHost(ctx, rules, pollSession,
+			agentHostWaitTimeout, ui.ReadOwnerWorkTree)
 		createWorkTree = func(ctx context.Context, missing focus.MissingWorkTree) (string, error) {
-			return focus.CreateWorkTree(ctx, rules, session, missing)
+			return focus.CreateWorkTree(ctx, rules, popupSession, missing)
 		}
 		agentHost = ui.AgentHost{
 			Name: rules.AgentHost,
 			ReadWorkTree: func(ctx context.Context, ownerWorkTree string) (gitrepo.AgentWorkTree, error) {
-				return focus.ReadAgentWorkTree(ctx, rules, session, ownerWorkTree)
+				return focus.ReadAgentWorkTree(ctx, rules, popupSession, ownerWorkTree)
 			},
 			RemoveWorkTree: func(ctx context.Context, ownerClone string, agentWorkTree gitrepo.AgentWorkTree) error {
-				return focus.RemoveAgentWorkTree(ctx, rules, session, ownerClone, agentWorkTree)
+				return focus.RemoveAgentWorkTree(ctx, rules, popupSession, ownerClone, agentWorkTree)
 			},
 		}
 	}
