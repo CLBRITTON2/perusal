@@ -333,7 +333,11 @@ func (shell *shellProcess) run(ctx context.Context, script string) (shellResult,
 func (shell *shellProcess) stop() error {
 	close(shell.stopped)
 	if err := shell.command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return fmt.Errorf("kill the shell: %w", err)
+		// Windows refuses to terminate a process that is exiting or has exited.
+		exited, exitedErr := hasExited(shell.command.Process)
+		if !exited {
+			return errors.Join(fmt.Errorf("kill the shell: %w", err), exitedErr)
+		}
 	}
 	err := shell.command.Wait()
 	if !errors.As(err, &shell.exit) && err != nil {
