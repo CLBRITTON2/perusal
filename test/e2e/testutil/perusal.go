@@ -35,8 +35,9 @@ type Perusal struct {
 	emulator      *vt.SafeEmulator
 	screenChanged chan struct{}
 	// exitErr is set before exited is closed.
-	exitErr error
-	exited  chan struct{}
+	exitErr   error
+	exited    chan struct{}
+	tracePath string
 	// closing is set before the pseudo-console closes, which fails a read of perusal's screen.
 	closing atomic.Bool
 	// outputErr is set before outputDone is closed.
@@ -118,11 +119,12 @@ func startPerusal(t *testing.T, workDir string, args []string, width int, height
 	require.NoError(t, err)
 	pseudoConsole, err := conpty.New(width, height, 0)
 	require.NoError(t, err)
+	tracePath := filepath.Join(t.TempDir(), "tea-trace.log")
 	_, processHandle, err := pseudoConsole.Spawn(executable, append([]string{executable}, args...),
-		&syscall.ProcAttr{Dir: workDir})
+		&syscall.ProcAttr{Dir: workDir, Env: append(os.Environ(), "TEA_TRACE="+tracePath)})
 	require.NoError(t, err)
 	perusal := &Perusal{workDir: workDir, args: args, width: width, height: height,
-		processHandle: windows.Handle(processHandle), pseudoConsole: pseudoConsole,
+		processHandle: windows.Handle(processHandle), pseudoConsole: pseudoConsole, tracePath: tracePath,
 		emulator: vt.NewSafeEmulator(width, height), screenChanged: make(chan struct{}, 1), exited: make(chan struct{}),
 		outputDone: make(chan struct{}), forwardErr: make(chan error, 1)}
 	go perusal.copyOutputToEmulator()
@@ -242,9 +244,26 @@ func (perusal *Perusal) waitForScreen(t *testing.T, wanted string, matches func(
 		select {
 		case <-perusal.screenChanged:
 		case <-perusal.exited:
-			require.Failf(t, "perusal exited", "waiting for %s. Its last screen:\n%s", wanted, perusal.Screen())
+			require.Failf(t, "perusal exited", "waiting for %s. Its last screen:\n%s\n%s", wanted, perusal.Screen(),
+				perusal.inputTraceText())
 		case <-deadline:
-			require.Failf(t, "screen never matched", "waited 10 s for %s. The last screen:\n%s", wanted, screen)
+			require.Failf(t, "screen never matched", "waited 10 s for %s. The last screen:\n%s\n%s", wanted, screen,
+				perusal.inputTraceText())
 		}
 	}
+}
+
+// inputTraceText is the TEA_TRACE log without its output lines, which repeat every frame perusal drew.
+func (perusal *Perusal) inputTraceText() string {
+	content, err := os.ReadFile(perusal.tracePath)
+	if err != nil {
+		return fmt.Sprintf("perusal's input trace is unreadable: %v", err)
+	}
+	inputLines := []string{}
+	for _, line := range strings.Split(string(content), "\n") {
+		if !strings.Contains(line, "output: ") {
+			inputLines = append(inputLines, line)
+		}
+	}
+	return "perusal's input trace:\n" + strings.Join(inputLines, "\n")
 }
