@@ -279,6 +279,7 @@ func agentHostRules(t *testing.T, agentDir string, ownerDir string) Rules {
 func TestWriteOwnerState(t *testing.T) {
 	t.Run("writesFileNamesHoldingQuotesAsTheyAre", writesFileNamesHoldingQuotesAsTheyAre)
 	t.Run("failsWhenTheFolderIsMissing", failsWhenTheFolderIsMissing)
+	t.Run("leavesSyncAllOutBeforeTheFirstSyncAll", leavesSyncAllOutBeforeTheFirstSyncAll)
 }
 
 func writesFileNamesHoldingQuotesAsTheyAre(t *testing.T) {
@@ -305,6 +306,18 @@ func failsWhenTheFolderIsMissing(t *testing.T) {
 	err := writeOwnerState(context.Background(), runLocalScript, file, emptyState)
 
 	require.ErrorContains(t, err, "Could not find a part of the path")
+}
+
+func leavesSyncAllOutBeforeTheFirstSyncAll(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "owner-state.json")
+	emptyState := OwnerState{Focused: []string{}, WorkTrees: []OwnerWorkTree{}}
+
+	err := writeOwnerState(context.Background(), runLocalScript, file, emptyState)
+
+	require.NoError(t, err)
+	content, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.NotContains(t, string(content), "syncAll")
 }
 
 // runLocalScript stands in for the agent host's ssh login shell, failing as Session.Run does on a thrown error.

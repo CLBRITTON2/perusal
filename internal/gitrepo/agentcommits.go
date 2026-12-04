@@ -330,24 +330,95 @@ func RemoveAgentWorkTree(ctx context.Context, run func(ctx context.Context, scri
 	return nil
 }
 
-// FetchAgentCopy fetches origin in dir, the agent's copy, and reports whether dir exists.
-func FetchAgentCopy(ctx context.Context, run func(ctx context.Context, script string) ([]byte, error),
-	dir string) (bool, error) {
-	quotedDir := agenthost.QuotedString(dir)
-	output, err := run(ctx, "if (Test-Path -LiteralPath "+quotedDir+" -PathType Container) { "+
-		"$null = git -C "+quotedDir+" fetch origin; "+
-		"if ($LASTEXITCODE -ne 0) { throw ('git fetch origin exited with ' + $LASTEXITCODE) }; 'fetched' } "+
-		"else { 'missing' }")
+// Missing and AtCommit copies are left unfetched.
+type AgentCopyFetch struct {
+	Missing  bool
+	AtCommit bool
+	Err      error
+}
+
+// The JSON agentCopiesFetchScript prints for each copy.
+type agentCopyFetchOutput struct {
+	Dir   string `json:"dir"`
+	State string `json:"state"`
+	Error string `json:"error"`
+}
+
+// FetchAgentCopies fetches origin in each of dirs, the agent's copies, whose HEAD is not the commit at the same index
+// of commits, in one script run. It fetches once for the copies of one clone, since they share refs/remotes and git
+// refuses a remote ref two fetches update at once ("cannot lock ref"), and the clones in parallel. One copy's failure
+// goes in its AgentCopyFetch without stopping the others.
+func FetchAgentCopies(ctx context.Context, run func(ctx context.Context, script string) ([]byte, error),
+	dirs []string, commits []string) ([]AgentCopyFetch, error) {
+	if len(dirs) == 0 {
+		return []AgentCopyFetch{}, nil
+	}
+	output, err := run(ctx, agentCopiesFetchScript(dirs, commits))
 	if err != nil {
-		return false, fmt.Errorf("fetch origin in the agent's copy %s: %w", dir, err)
+		return []AgentCopyFetch{}, fmt.Errorf("fetch origin in the agent's copies: %w", err)
 	}
-	switch strings.TrimSpace(string(output)) {
-	case "fetched":
-		return true, nil
-	case "missing":
-		return false, nil
+	var outputs []agentCopyFetchOutput
+	if err := json.Unmarshal(output, &outputs); err != nil {
+		return []AgentCopyFetch{}, fmt.Errorf("fetch origin in the agent's copies: read %q: %w", output, err)
 	}
-	return false, fmt.Errorf("fetch origin in the agent's copy %s: want fetched or missing, got %q", dir, output)
+	if len(outputs) != len(dirs) {
+		return []AgentCopyFetch{}, fmt.Errorf("fetch origin in the agent's copies: got %d for %d copies: %q",
+			len(outputs), len(dirs), output)
+	}
+	fetches := make([]AgentCopyFetch, len(dirs))
+	for index, dir := range dirs {
+		fetchOutput := outputs[index]
+		if fetchOutput.Dir != dir {
+			return []AgentCopyFetch{}, fmt.Errorf("fetch origin in the agent's copies: got %s in place of %s",
+				fetchOutput.Dir, dir)
+		}
+		switch fetchOutput.State {
+		case "missing":
+			fetches[index] = AgentCopyFetch{Missing: true, AtCommit: false, Err: nil}
+		case "atCommit":
+			fetches[index] = AgentCopyFetch{Missing: false, AtCommit: true, Err: nil}
+		case "fetched":
+			fetches[index] = AgentCopyFetch{Missing: false, AtCommit: false, Err: nil}
+		case "failed":
+			fetches[index] = AgentCopyFetch{Missing: false, AtCommit: false,
+				Err: fmt.Errorf("fetch origin in the agent's copy %s: %s", dir, fetchOutput.Error)}
+		default:
+			return []AgentCopyFetch{}, fmt.Errorf("fetch origin in the agent's copy %s: want missing, atCommit, "+
+				"fetched or failed, got %q", dir, fetchOutput.State)
+		}
+	}
+	return fetches, nil
+}
+
+// ForEach-Object -Parallel needs PowerShell 7. Group-Object compares the clones' git dirs case-insensitively, as
+// Windows compares paths.
+func agentCopiesFetchScript(dirs []string, commits []string) string {
+	copies := make([]string, len(dirs))
+	for index, dir := range dirs {
+		copies[index] = "[pscustomobject]@{ dir = " + agenthost.QuotedString(dir) + "; commit = " +
+			agenthost.QuotedString(commits[index]) + "; clone = ''; state = ''; error = '' }"
+	}
+	// Exit codes are checked by hand, as in agentHeadsScript.
+	return strings.Join([]string{
+		"$copies = @(" + strings.Join(copies, ", ") + ")",
+		"foreach ($copy in $copies) { " +
+			"if (-not (Test-Path -LiteralPath $copy.dir -PathType Container)) { $copy.state = 'missing'; continue }; " +
+			"$revParse = @(git -C $copy.dir rev-parse HEAD --path-format=absolute --git-common-dir); " +
+			"if ($LASTEXITCODE -ne 0) { $copy.state = 'failed'; " +
+			"$copy.error = 'git rev-parse exited with ' + $LASTEXITCODE; continue }; " +
+			"if ($revParse[0] -eq $copy.commit) { $copy.state = 'atCommit'; continue }; " +
+			"$copy.clone = $revParse[1]; $copy.state = 'fetch' }",
+		"$fetches = @($copies | Where-Object { $_.state -eq 'fetch' } | Group-Object -Property clone | " +
+			"ForEach-Object -ThrottleLimit 16 -Parallel { " +
+			"$fetchOutput = @(git -C $_.Group[0].dir fetch origin 2>&1); $fetchError = ''; " +
+			"if ($LASTEXITCODE -ne 0) { $fetchError = 'git fetch origin exited with ' + $LASTEXITCODE + ': ' + " +
+			"($fetchOutput -join ' ') }; " +
+			"[pscustomobject]@{ clone = $_.Name; error = $fetchError } })",
+		"foreach ($copy in $copies) { if ($copy.state -ne 'fetch') { continue }; " +
+			"$fetch = @($fetches | Where-Object { $_.clone -eq $copy.clone })[0]; " +
+			"if ($fetch.error) { $copy.state = 'failed'; $copy.error = $fetch.error } else { $copy.state = 'fetched' } }",
+		"ConvertTo-Json -Compress -InputObject @($copies | Select-Object -Property dir, state, error)",
+	}, "; ")
 }
 
 // FastForwardAgentCopy runs merge --ff-only commit in dir, the agent's copy, when it has no uncommitted changes, has

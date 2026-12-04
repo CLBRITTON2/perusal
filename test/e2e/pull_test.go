@@ -5,6 +5,7 @@ package e2e_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,9 @@ func TestPull(t *testing.T) {
 	t.Run("pullFastForwardsABranchThatIsBehind", pullFastForwardsABranchThatIsBehind)
 	t.Run("syncAllPullsOnlyTheCleanRowsThatAreOnlyBehind", syncAllPullsOnlyTheCleanRowsThatAreOnlyBehind)
 	t.Run("syncAllShowsAFailedFetchAndSyncsTheOtherRows", syncAllShowsAFailedFetchAndSyncsTheOtherRows)
+	t.Run("syncAllPullsACloneAndItsWorkTreeWhoseBranchesAllMoved", syncAllPullsACloneAndItsWorkTreeWhoseBranchesAllMoved)
+	t.Run("syncAllPullsAWorkTreeTrackingAnotherRemoteThanItsClone",
+		syncAllPullsAWorkTreeTrackingAnotherRemoteThanItsClone)
 	t.Run("rebaseMovesABranchOntoTheDefaultBranch", rebaseMovesABranchOntoTheDefaultBranch)
 	t.Run("cherryPickPutsAWorkTreeBranchsCommitOnMain", cherryPickPutsAWorkTreeBranchsCommitOnMain)
 	t.Run("pullFromAMissingRemoteShowsGitsError", pullFromAMissingRemoteShowsGitsError)
@@ -83,17 +87,70 @@ func syncAllShowsAFailedFetchAndSyncsTheOtherRows(t *testing.T) {
 	projectCommit := testutil.PushCommitFromAnotherClone(t, projectBare, "remote.txt")
 	broken := filepath.Join(ownerDir, "broken")
 	brokenBare := testutil.CloneThroughBareOrigin(t, broken)
+	brokenWorkTree := filepath.Join(ownerDir, "broken-feature")
+	testutil.GitOutput(t, broken, "worktree", "add", "-b", "feature", brokenWorkTree)
 	err := os.RemoveAll(brokenBare)
 	require.NoError(t, err)
 	testutil.DenyGuestWritesToGitDir(t, project)
 	testutil.DenyGuestWritesToGitDir(t, broken)
-	// The footer is one line, cut at the screen width, and git names both temp dirs in it.
-	perusal := startPerusalOnTheOverview(t, ownerDir, project, 400, "repositories")
+	// The footer is one line, cut at the screen width, and git names both temp dirs in each failure.
+	perusal := startPerusalOnTheOverview(t, ownerDir, project, 1200, "repositories")
 	perusal.WaitForTextGone(t, "loading...")
 	perusal.SendKeys(t, "F")
-	perusal.WaitForText(t, "sync failed: run git fetch --prune in "+filepath.ToSlash(broken))
+	screen := perusal.WaitForText(t, "sync failed: run git fetch --prune origin in "+filepath.ToSlash(broken))
+	require.Equal(t, 1, strings.Count(screen, "run git fetch"))
 	projectHead := testutil.GitOutput(t, project, "rev-parse", "HEAD")
 	require.Equal(t, projectCommit, projectHead)
+}
+
+// A clone and its work tree fetching at once both update every moved remote ref, and git fails one of them with
+// cannot lock ref.
+func syncAllPullsACloneAndItsWorkTreeWhoseBranchesAllMoved(t *testing.T) {
+	clone, workTree := cloneWithLinkedWorkTreeOnFeature(t)
+	ownerDir := filepath.Dir(clone)
+	testutil.GitOutput(t, workTree, "push", "--set-upstream", "origin", "feature")
+	testutil.GitOutput(t, clone, "push", "origin", "main:b1", "main:b2", "main:b3", "main:b4")
+	testutil.GitOutput(t, clone, "fetch")
+	origin := testutil.GitOutput(t, clone, "remote", "get-url", "origin")
+	otherClone := t.TempDir()
+	testutil.GitOutput(t, otherClone, "clone", origin, otherClone)
+	pushedCommit := testutil.CommitNewFile(t, otherClone, "remote.txt")
+	testutil.GitOutput(t, otherClone, "push", "origin", "HEAD:main", "HEAD:feature", "HEAD:b1", "HEAD:b2", "HEAD:b3",
+		"HEAD:b4")
+	testutil.DenyGuestWritesToGitDir(t, clone)
+	perusal := startPerusalOnTheOverview(t, ownerDir, clone, 160, "repositories")
+	perusal.WaitForTextGone(t, "loading...")
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository, pulled project, project-feature")
+	cloneHead := testutil.GitOutput(t, clone, "rev-parse", "HEAD")
+	require.Equal(t, pushedCommit, cloneHead)
+	workTreeHead := testutil.GitOutput(t, workTree, "rev-parse", "HEAD")
+	require.Equal(t, pushedCommit, workTreeHead)
+}
+
+// Sync all fetches the clone's remotes in the clone's first row, so the work tree's remote must be fetched there too.
+func syncAllPullsAWorkTreeTrackingAnotherRemoteThanItsClone(t *testing.T) {
+	clone, workTree := cloneWithLinkedWorkTreeOnFeature(t)
+	ownerDir := filepath.Dir(clone)
+	origin := testutil.GitOutput(t, clone, "remote", "get-url", "origin")
+	fork := filepath.Join(t.TempDir(), "fork.git")
+	testutil.GitOutput(t, clone, "clone", "--bare", origin, fork)
+	testutil.GitOutput(t, clone, "remote", "add", "fork", fork)
+	testutil.GitOutput(t, workTree, "push", "--set-upstream", "fork", "feature")
+	otherClone := t.TempDir()
+	testutil.GitOutput(t, otherClone, "clone", origin, otherClone)
+	pushedCommit := testutil.CommitNewFile(t, otherClone, "remote.txt")
+	testutil.GitOutput(t, otherClone, "push", "origin", "HEAD:main")
+	testutil.GitOutput(t, otherClone, "push", fork, "HEAD:feature")
+	testutil.DenyGuestWritesToGitDir(t, clone)
+	perusal := startPerusalOnTheOverview(t, ownerDir, clone, 160, "repositories")
+	perusal.WaitForTextGone(t, "loading...")
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository, pulled project, project-feature")
+	cloneHead := testutil.GitOutput(t, clone, "rev-parse", "HEAD")
+	require.Equal(t, pushedCommit, cloneHead)
+	workTreeHead := testutil.GitOutput(t, workTree, "rev-parse", "HEAD")
+	require.Equal(t, pushedCommit, workTreeHead)
 }
 
 // The branch is not fetched before R, so the rebase fetches the pushed commit itself.

@@ -1,7 +1,7 @@
 //go:build windows
 
 // Command ssh stands in for OpenSSH in the e2e tests, so perusal follow reaches this machine as its agentHost. It runs
-// the remote command, its last argument, in a local Windows PowerShell. While the file PERUSAL_E2E_UNREACHABLE_FLAG
+// the remote command, its last argument, in a local PowerShell 7. While the file PERUSAL_E2E_UNREACHABLE_FLAG
 // names exists, it fails as ssh fails for a host it cannot reach, and a running one exits.
 package main
 
@@ -24,7 +24,7 @@ func main() {
 	if isFlagSet(unreachableFlag) {
 		exitUnreachable(host)
 	}
-	shell := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", os.Args[len(os.Args)-1])
+	shell := exec.Command("pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", os.Args[len(os.Args)-1])
 	// Copied through pipes of its own, so the shell holds none of perusal's handles once this process is killed.
 	shell.Stdin = struct{ io.Reader }{os.Stdin}
 	shell.Stdout = struct{ io.Writer }{os.Stdout}
@@ -37,7 +37,7 @@ func main() {
 		fail(err)
 	}
 	if err := shell.Start(); err != nil {
-		fail(fmt.Errorf("start powershell.exe: %w", err))
+		fail(fmt.Errorf("start pwsh.exe: %w", err))
 	}
 	if err := assignToJob(job, shell.Process.Pid); err != nil {
 		fail(err)
@@ -54,7 +54,7 @@ func main() {
 		os.Exit(exitErr.ExitCode())
 	}
 	if err != nil {
-		fail(fmt.Errorf("wait for powershell.exe: %w", err))
+		fail(fmt.Errorf("wait for pwsh.exe: %w", err))
 	}
 }
 
@@ -90,15 +90,15 @@ func jobKillingItsProcessesOnClose() (windows.Handle, error) {
 func assignToJob(job windows.Handle, pid int) error {
 	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
-		return fmt.Errorf("open powershell.exe (pid %d): %w", pid, err)
+		return fmt.Errorf("open pwsh.exe (pid %d): %w", pid, err)
 	}
 	assignErr := windows.AssignProcessToJobObject(job, process)
 	if assignErr != nil {
-		assignErr = fmt.Errorf("put powershell.exe (pid %d) in the job object: %w", pid, assignErr)
+		assignErr = fmt.Errorf("put pwsh.exe (pid %d) in the job object: %w", pid, assignErr)
 	}
 	closeErr := windows.CloseHandle(process)
 	if closeErr != nil {
-		closeErr = fmt.Errorf("close powershell.exe (pid %d): %w", pid, closeErr)
+		closeErr = fmt.Errorf("close pwsh.exe (pid %d): %w", pid, closeErr)
 	}
 	return errors.Join(assignErr, closeErr)
 }

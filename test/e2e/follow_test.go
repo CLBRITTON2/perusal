@@ -31,7 +31,10 @@ func TestFollow(t *testing.T) {
 	t.Run("syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing", syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing)
 	t.Run("syncAllLeavesAnAgentCopyWithChanges", syncAllLeavesAnAgentCopyWithChanges)
 	t.Run("syncAllLeavesAnAgentCopyOnAnotherBranch", syncAllLeavesAnAgentCopyOnAnotherBranch)
+	t.Run("syncAllFetchesNothingInAnAgentCopyAtTheOwnersCommit", syncAllFetchesNothingInAnAgentCopyAtTheOwnersCommit)
+	t.Run("syncAllFetchesAnAgentCloneAndItsWorkTree", syncAllFetchesAnAgentCloneAndItsWorkTree)
 	t.Run("syncAllNamesTheAgentHostAndPathOfAFailedFetch", syncAllNamesTheAgentHostAndPathOfAFailedFetch)
+	t.Run("syncAllShowsAnUnreachableAgentHostOnce", syncAllShowsAnUnreachableAgentHostOnce)
 }
 
 // While a repository is under review, a new focus waits for the terminal to lose focus, which "\x1b[O" reports.
@@ -84,13 +87,8 @@ func agentCommitIsTakenAsUnstagedChanges(t *testing.T) {
 	ownerStatus := testutil.GitOutput(t, ownerClone, "status", "--porcelain")
 	require.Equal(t, "?? agent.txt", ownerStatus)
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		content, err := os.ReadFile(config.OwnerStateFile)
-		if !assert.NoError(collect, err) {
-			return
-		}
-		ownerState := focus.OwnerState{}
-		err = json.Unmarshal(content, &ownerState)
-		if !assert.NoError(collect, err) {
+		ownerState, read := readOwnerState(collect, config.OwnerStateFile)
+		if !read {
 			return
 		}
 		if !assert.Len(collect, ownerState.WorkTrees, 1) {
@@ -222,6 +220,40 @@ func syncAllLeavesAnAgentCopyOnAnotherBranch(t *testing.T) {
 	require.Empty(t, takenRefs)
 }
 
+// A fetch writes FETCH_HEAD.
+func syncAllFetchesNothingInAnAgentCopyAtTheOwnersCommit(t *testing.T) {
+	agentClone, _, config := agentAndOwnerClonesOfOneOrigin(t)
+	fetchHead := filepath.Join(agentClone, ".git", "FETCH_HEAD")
+	testutil.GitOutput(t, agentClone, "fetch", "origin")
+	before, err := os.Stat(fetchHead)
+	require.NoError(t, err)
+	perusal := startFollowOnTheOverview(t, config)
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository")
+	after, err := os.Stat(fetchHead)
+	require.NoError(t, err)
+	require.Equal(t, before.ModTime(), after.ModTime())
+}
+
+// The owner's commit on feature makes the agent's feature copy differ from it, so both copies are fetched.
+func syncAllFetchesAnAgentCloneAndItsWorkTree(t *testing.T) {
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	agentWorkTree := filepath.Join(config.AgentDir, "worktrees", "project", "feature")
+	testutil.GitOutput(t, agentClone, "worktree", "add", "-b", "feature", agentWorkTree)
+	ownerWorkTree := filepath.Join(config.OwnerDir, "worktrees", "project", "feature")
+	testutil.GitOutput(t, ownerClone, "worktree", "add", "-b", "feature", ownerWorkTree)
+	testutil.CommitNewFile(t, ownerWorkTree, "owner.txt")
+	pushed := pushCommitToTheOrigin(t, ownerClone)
+	perusal := startFollowOnTheOverview(t, config)
+	perusal.SendKeys(t, "F")
+	screen := perusal.WaitForText(t, "synced every repository, pulled project")
+	require.NotContains(t, screen, "sync failed")
+	agentHead := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	require.Equal(t, pushed, agentHead)
+	workTreeOriginMain := testutil.GitOutput(t, agentWorkTree, "rev-parse", "origin/main")
+	require.Equal(t, pushed, workTreeOriginMain)
+}
+
 func syncAllNamesTheAgentHostAndPathOfAFailedFetch(t *testing.T) {
 	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
 	pushed := pushCommitToTheOrigin(t, ownerClone)
@@ -231,6 +263,46 @@ func syncAllNamesTheAgentHostAndPathOfAFailedFetch(t *testing.T) {
 	perusal.WaitForText(t, "sync failed: agent-host project: fetch origin in the agent's copy")
 	ownerHead := testutil.GitOutput(t, ownerClone, "rev-parse", "HEAD")
 	require.Equal(t, pushed, ownerHead)
+	// The owner state is written again at the next scan, 15 s after the last one.
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		ownerState, read := readOwnerState(collect, config.OwnerStateFile)
+		if !read {
+			return
+		}
+		if !assert.Len(collect, ownerState.SyncAll.Failures, 1) {
+			return
+		}
+		assert.Contains(collect, ownerState.SyncAll.Failures[0], "agent-host project: fetch origin in the agent's copy")
+		_, err := time.Parse(time.RFC3339, ownerState.SyncAll.FinishedAt)
+		assert.NoError(collect, err)
+	}, 20*time.Second, 100*time.Millisecond)
+}
+
+func syncAllShowsAnUnreachableAgentHostOnce(t *testing.T) {
+	unreachableFlag := filepath.Join(t.TempDir(), "unreachable")
+	t.Setenv("PERUSAL_E2E_UNREACHABLE_FLAG", unreachableFlag)
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	agentWorkTree := filepath.Join(config.AgentDir, "worktrees", "project", "feature")
+	testutil.GitOutput(t, agentClone, "worktree", "add", "-b", "feature", agentWorkTree)
+	ownerWorkTree := filepath.Join(config.OwnerDir, "worktrees", "project", "feature")
+	testutil.GitOutput(t, ownerClone, "worktree", "add", "-b", "feature", ownerWorkTree)
+	pushCommitToTheOrigin(t, ownerClone)
+	perusal := startFollowOnTheOverview(t, config)
+	testutil.WriteFile(t, unreachableFlag, "")
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "sync failed: agent-host: fetch origin in the agent's copies")
+	// The owner state reaches the host again at the next scan, 15 s after the last one.
+	require.NoError(t, os.Remove(unreachableFlag))
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		ownerState, read := readOwnerState(collect, config.OwnerStateFile)
+		if !read {
+			return
+		}
+		if !assert.Len(collect, ownerState.SyncAll.Failures, 1) {
+			return
+		}
+		assert.Contains(collect, ownerState.SyncAll.Failures[0], "agent-host: fetch origin in the agent's copies")
+	}, 20*time.Second, 100*time.Millisecond)
 }
 
 func pushCommitToTheOrigin(t *testing.T, clone string) string {
@@ -251,6 +323,17 @@ func startFollowOnTheOverview(t *testing.T, config focus.Config) *testutil.Perus
 	perusal.WaitForText(t, "repositories")
 	perusal.WaitForTextGone(t, "loading...")
 	return perusal
+}
+
+// It reports false when the file could not be read or decoded, which it records in collect.
+func readOwnerState(collect *assert.CollectT, file string) (focus.OwnerState, bool) {
+	content, err := os.ReadFile(file)
+	if !assert.NoError(collect, err) {
+		return focus.OwnerState{}, false
+	}
+	ownerState := focus.OwnerState{}
+	err = json.Unmarshal(content, &ownerState)
+	return ownerState, assert.NoError(collect, err)
 }
 
 // agentHost reaches this machine through the ssh stand-in.

@@ -129,57 +129,128 @@ type syncAllRequest struct {
 	agentHost AgentHost
 }
 
+// err is the first git command of the row's sync that failed.
+type syncedRow struct {
+	row    repositoryRow
+	pulled bool
+	err    error
+}
+
+// syncAll syncs different clones in parallel. A failed fetch is reported once, though every row fetching that remote
+// carries it.
 func (r syncAllRequest) syncAll() tea.Msg {
 	ctx := context.Background()
-	results := make([]repositoryRow, len(r.found))
-	pulled := make([]bool, len(r.found))
-	errs := make([]error, len(r.found))
-	var group sync.WaitGroup
+	synced := make([]syncedRow, len(r.found))
+	indexesByCommonDir := map[string][]int{}
 	for index, repository := range r.found {
+		dir := commonDir(repository.Repository)
+		indexesByCommonDir[dir] = append(indexesByCommonDir[dir], index)
+	}
+	var group sync.WaitGroup
+	for _, indexes := range indexesByCommonDir {
 		group.Go(func() {
-			if errs[index] = repository.Repository.Fetch(ctx); errs[index] != nil {
-				return
+			clone := []focus.FoundRepository{}
+			for _, index := range indexes {
+				clone = append(clone, r.found[index])
 			}
-			row, err := loadOverviewRow(ctx, repository)
-			pullable := err == nil && len(row.status.Files) == 0 && fastForwardable(row.status)
-			if pullable {
-				if err = repository.Repository.Pull(ctx); err == nil {
-					pulled[index] = true
-					row, err = loadOverviewRow(ctx, repository)
-				}
+			for position, row := range syncClone(ctx, clone) {
+				synced[indexes[position]] = row
 			}
-			results[index], errs[index] = row, err
 		})
 	}
 	group.Wait()
 	msg := syncedAllMsg{dirs: dirsOf(r.found), rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0,
 		failures: []string{}}
-	for index, row := range results {
+	for _, row := range synced {
 		switch {
-		case errs[index] != nil:
-			msg.failures = append(msg.failures, errs[index].Error())
+		case row.err != nil:
+			if !slices.Contains(msg.failures, row.err.Error()) {
+				msg.failures = append(msg.failures, row.err.Error())
+			}
 			continue
-		case pulled[index]:
-			msg.pulled = append(msg.pulled, row.RelativePath)
-		case len(row.status.Files) > 0 && fastForwardable(row.status):
+		case row.pulled:
+			msg.pulled = append(msg.pulled, row.row.RelativePath)
+		case len(row.row.status.Files) > 0 && fastForwardable(row.row.status):
 			msg.skippedWithChanges++
 		}
-		msg.rows = append(msg.rows, row)
+		msg.rows = append(msg.rows, row.row)
 	}
 	if r.agentHost.Name == "" {
 		return msg
 	}
+	cleanRows := []repositoryRow{}
+	heads := []focus.OwnerHead{}
 	for _, row := range msg.rows {
 		onCleanBranch := len(row.status.Files) == 0 && row.status.Branch != "" && row.status.HasCommits
-		if !onCleanBranch {
-			continue
-		}
-		err := r.agentHost.MoveCopyToOwnerHead(ctx, row.Repository, row.status.Branch, row.status.Head)
-		if err != nil {
-			msg.failures = append(msg.failures, r.agentHost.Name+" "+row.RelativePath+": "+err.Error())
+		if onCleanBranch {
+			cleanRows = append(cleanRows, row)
+			heads = append(heads, focus.OwnerHead{WorkTree: row.Repository, Branch: row.status.Branch,
+				Commit: row.status.Head})
 		}
 	}
+	moveErrs, err := r.agentHost.MoveCopiesToOwnerHeads(ctx, heads)
+	if err != nil {
+		msg.failures = append(msg.failures, r.agentHost.Name+": "+err.Error())
+	}
+	for index, moveErr := range moveErrs {
+		if moveErr != nil {
+			msg.failures = append(msg.failures, r.agentHost.Name+" "+cleanRows[index].RelativePath+": "+moveErr.Error())
+		}
+	}
+	r.agentHost.RecordSyncAll(focus.SyncAllResult{FinishedAt: time.Now().Format(time.RFC3339), Failures: msg.failures})
 	return msg
+}
+
+// syncClone fetches each remote the rows of one clone fetch from once, in sequence in the clone's first row, since its
+// work trees share refs/remotes and git refuses a remote ref two fetches update at once ("cannot lock ref"). Then it
+// syncs the rows in parallel, with no further fetch.
+func syncClone(ctx context.Context, clone []focus.FoundRepository) []syncedRow {
+	synced := make([]syncedRow, len(clone))
+	remotes := make([]string, len(clone))
+	var group sync.WaitGroup
+	for index, repository := range clone {
+		group.Go(func() {
+			remotes[index], synced[index].err = repository.Repository.FetchRemote(ctx)
+		})
+	}
+	group.Wait()
+	fetchErrs := map[string]error{}
+	for index, remote := range remotes {
+		_, fetched := fetchErrs[remote]
+		if synced[index].err != nil || fetched {
+			continue
+		}
+		fetchErrs[remote] = clone[0].Repository.FetchFrom(ctx, remote)
+	}
+	for index, repository := range clone {
+		if synced[index].err != nil {
+			continue
+		}
+		if err := fetchErrs[remotes[index]]; err != nil {
+			synced[index].err = err
+			continue
+		}
+		group.Go(func() {
+			synced[index] = syncFetchedRow(ctx, repository)
+		})
+	}
+	group.Wait()
+	return synced
+}
+
+func syncFetchedRow(ctx context.Context, repository focus.FoundRepository) syncedRow {
+	workTreeStatus, err := repository.Repository.Status(ctx)
+	if err != nil {
+		return syncedRow{row: repositoryRow{}, pulled: false, err: err}
+	}
+	pullable := len(workTreeStatus.Files) == 0 && fastForwardable(workTreeStatus)
+	if pullable {
+		if err := repository.Repository.FastForwardToUpstream(ctx); err != nil {
+			return syncedRow{row: repositoryRow{}, pulled: false, err: err}
+		}
+	}
+	row, err := loadOverviewRow(ctx, repository)
+	return syncedRow{row: row, pulled: pullable && err == nil, err: err}
 }
 
 func fastForwardable(status gitrepo.Status) bool {
@@ -673,7 +744,7 @@ func (m Model) cherryPickRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
 	case len(row.status.Files) > 0:
 		return m.withFooterError(row.RelativePath + " has uncommitted changes, and a cherry-pick takes only commits, " +
 			"so commit them first"), nil
-	case !isLinkedWorkTree(row):
+	case !isLinkedWorkTree(row.Repository):
 		return m.withFooterError(row.RelativePath + " is a main clone, cherry-pick from a work tree made by " +
 			"git worktree add"), nil
 	}
@@ -700,16 +771,44 @@ func (m Model) cherryPickRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
 
 // isLinkedWorkTree reads a work tree made by git worktree add from its git directory, which sits under its main
 // clone's worktrees folder, so no git runs.
-func isLinkedWorkTree(row repositoryRow) bool {
-	adminDir := row.Repository.GitDir
+func isLinkedWorkTree(repository gitrepo.Repository) bool {
+	adminDir := repository.GitDir
 	return adminDir != "" && filepath.Base(filepath.Dir(adminDir)) == "worktrees"
 }
 
+// commonDir is the git directory whose refs the work tree uses: its main clone's for a linked work tree.
+func commonDir(repository gitrepo.Repository) string {
+	if isLinkedWorkTree(repository) {
+		return filepath.Dir(filepath.Dir(repository.GitDir))
+	}
+	return filepath.Clean(repository.GitDir)
+}
+
+// syncingCloneRow finds another row of row's clone that a pull, sync or rebase is running in.
+func (m Model) syncingCloneRow(row repositoryRow) (repositoryRow, bool) {
+	rowCommonDir := commonDir(row.Repository)
+	for _, candidate := range m.overviewRows {
+		other, isRepository := candidate.(repositoryRow)
+		if !isRepository || other.Repository.Dir == row.Repository.Dir {
+			continue
+		}
+		syncingSameClone := m.syncing[other.Repository.Dir] != "" && commonDir(other.Repository) == rowCommonDir
+		if syncingSameClone {
+			return other, true
+		}
+	}
+	return repositoryRow{}, false
+}
+
+func sharesCloneRefusal(row repositoryRow, syncingRow repositoryRow) string {
+	return row.RelativePath + " shares a clone with " + syncingRow.RelativePath + ", which is syncing"
+}
+
 func (m Model) mainCloneRow(row repositoryRow) (repositoryRow, bool) {
-	commonDir := filepath.Dir(filepath.Dir(row.Repository.GitDir))
+	rowCommonDir := commonDir(row.Repository)
 	mainIndex := slices.IndexFunc(m.overviewRows, func(candidate overviewRow) bool {
 		mainClone, isLoaded := candidate.(repositoryRow)
-		return isLoaded && mainClone.Repository.GitDir == commonDir
+		return isLoaded && mainClone.Repository.GitDir == rowCommonDir
 	})
 	if mainIndex < 0 {
 		return repositoryRow{}, false
@@ -722,7 +821,7 @@ func (m Model) deleteWorkTreeRow(row repositoryRow) (tea.Model, tea.Cmd) {
 	switch {
 	case m.syncing[row.Repository.Dir] != "":
 		return m, nil
-	case !isLinkedWorkTree(row):
+	case !isLinkedWorkTree(row.Repository):
 		return m.withFooterError(row.RelativePath + " is the main work tree, which perusal never deletes"), nil
 	case row.Repository.Dir == m.repository.Dir:
 		return m.withFooterError(row.RelativePath + " is under review, so it cannot be deleted"), nil
@@ -756,10 +855,14 @@ func (m Model) withSelectedRepository(act func(repositoryRow) (tea.Model, tea.Cm
 }
 
 func (m Model) pullRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
+	if m.syncing[row.Repository.Dir] != "" {
+		return m, nil
+	}
+	if syncingRow, isSyncing := m.syncingCloneRow(row); isSyncing {
+		return m.withFooterError(sharesCloneRefusal(row, syncingRow)), nil
+	}
 	var pull tea.Cmd
 	switch {
-	case m.syncing[row.Repository.Dir] != "":
-		return m, nil
 	case row.finished:
 		pull = switchRequest{found: row.FoundRepository, branch: row.defaultBranch.Name}.switchAndPull
 	case row.status.Upstream == "":
@@ -775,9 +878,13 @@ func (m Model) pullRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
 
 // rebaseRepositoryRow refuses uncommitted changes, since a rebase that stops on a conflict would mix them in.
 func (m Model) rebaseRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
-	switch {
-	case m.syncing[row.Repository.Dir] != "":
+	if m.syncing[row.Repository.Dir] != "" {
 		return m, nil
+	}
+	if syncingRow, isSyncing := m.syncingCloneRow(row); isSyncing {
+		return m.withFooterError(sharesCloneRefusal(row, syncingRow)), nil
+	}
+	switch {
 	case row.status.Branch == "":
 		return m.withFooterError(row.RelativePath + " has a detached HEAD, so there is no branch to rebase"), nil
 	case len(row.status.Files) > 0:
@@ -786,14 +893,23 @@ func (m Model) rebaseRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
 	return m.withSyncing([]string{row.Repository.Dir}, "rebasing..."), rebaseRequest{found: row.FoundRepository}.rebase
 }
 
-// Skips the repositories a pull, sync or rebase is already running in.
+// Skips the repositories a pull, sync or rebase is already running in, and refuses those sharing a clone with one.
 func (m Model) syncAll() (tea.Model, tea.Cmd) {
 	found := []focus.FoundRepository{}
+	refusals := []string{}
 	for _, row := range m.overviewRows {
 		foundRow, isRepository := row.(repositoryRow)
-		if isRepository && m.syncing[foundRow.Repository.Dir] == "" {
-			found = append(found, foundRow.FoundRepository)
+		if !isRepository || m.syncing[foundRow.Repository.Dir] != "" {
+			continue
 		}
+		if syncingRow, isSyncing := m.syncingCloneRow(foundRow); isSyncing {
+			refusals = append(refusals, sharesCloneRefusal(foundRow, syncingRow))
+			continue
+		}
+		found = append(found, foundRow.FoundRepository)
+	}
+	if len(refusals) > 0 {
+		m = m.withFooterError(strings.Join(refusals, ", "))
 	}
 	if len(found) == 0 {
 		return m, nil

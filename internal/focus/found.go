@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"sync"
 
 	"github.com/CLBRITTON2/perusal/internal/gitrepo"
 )
@@ -66,11 +67,37 @@ type Found struct {
 	Refusals     []FoundRefusal
 }
 
+// SyncAll is absent until the first sync all.
 type OwnerState struct {
 	ReadAt      string          `json:"readAt"`
 	TakeFailure string          `json:"takeFailure"`
 	Focused     []string        `json:"focused"`
 	WorkTrees   []OwnerWorkTree `json:"workTrees"`
+	SyncAll     SyncAllResult   `json:"syncAll,omitzero"`
+}
+
+// FinishedAt is RFC 3339. Failures are the failures the footer shows after "sync failed: ", each in full.
+type SyncAllResult struct {
+	FinishedAt string   `json:"finishedAt"`
+	Failures   []string `json:"failures"`
+}
+
+// LastSyncAll hands the last sync all from the overview to the poll that writes the owner state.
+type LastSyncAll struct {
+	lock   sync.Mutex
+	result SyncAllResult
+}
+
+func (l *LastSyncAll) Record(result SyncAllResult) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	l.result = result
+}
+
+func (l *LastSyncAll) Result() SyncAllResult {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return l.result
 }
 
 type OwnerWorkTree struct {

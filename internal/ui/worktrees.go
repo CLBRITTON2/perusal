@@ -24,10 +24,11 @@ type WorkTreeCreator func(ctx context.Context, missing focus.MissingWorkTree) (s
 // AgentHost reads, removes and moves the agent's copy of an owner work tree on the machine the agent works in. Its zero
 // value is no agent host, where the agent works in the owner's own work trees.
 type AgentHost struct {
-	Name                string
-	ReadWorkTree        func(ctx context.Context, ownerWorkTree string) (gitrepo.AgentWorkTree, error)
-	RemoveWorkTree      func(ctx context.Context, ownerClone string, agentWorkTree gitrepo.AgentWorkTree) error
-	MoveCopyToOwnerHead func(ctx context.Context, ownerWorkTree gitrepo.Repository, branch string, commit string) error
+	Name                   string
+	ReadWorkTree           func(ctx context.Context, ownerWorkTree string) (gitrepo.AgentWorkTree, error)
+	RemoveWorkTree         func(ctx context.Context, ownerClone string, agentWorkTree gitrepo.AgentWorkTree) error
+	MoveCopiesToOwnerHeads func(ctx context.Context, heads []focus.OwnerHead) ([]error, error)
+	RecordSyncAll          func(result focus.SyncAllResult)
 }
 
 type workTreeCreateRequest struct {

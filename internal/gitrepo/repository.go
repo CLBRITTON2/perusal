@@ -342,8 +342,35 @@ func (r Repository) Fetch(ctx context.Context) error {
 	return r.run(ctx, "fetch", "--prune")
 }
 
+// FetchRemote is the remote Fetch fetches: the current branch's upstream remote, or origin when HEAD is detached or its
+// branch tracks nothing.
+func (r Repository) FetchRemote(ctx context.Context) (string, error) {
+	output, err := r.git(ctx, "for-each-ref", "--format=%(HEAD)%(upstream:remotename)", "refs/heads")
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(string(output)) {
+		remote, isHead := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "*")
+		if isHead && remote != "" {
+			return remote, nil
+		}
+	}
+	return "origin", nil
+}
+
+// FetchFrom fetches remote and drops the remote-tracking branches it no longer has.
+func (r Repository) FetchFrom(ctx context.Context, remote string) error {
+	return r.run(ctx, "fetch", "--prune", remote)
+}
+
 func (r Repository) Pull(ctx context.Context) error {
 	return r.run(ctx, "pull", "--ff-only", "--no-rebase")
+}
+
+// FastForwardToUpstream moves the current branch to its upstream as last fetched, and fails unless that is a fast
+// forward.
+func (r Repository) FastForwardToUpstream(ctx context.Context) error {
+	return r.run(ctx, "merge", "--ff-only", "@{upstream}")
 }
 
 // CherryPickBranch cherry-picks the commits on branch that HEAD lacks, skipping those already cherry-picked, onto HEAD,

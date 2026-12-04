@@ -52,7 +52,8 @@ type Session struct {
 	shell      *shellProcess
 }
 
-// NewSession runs scripts in host's ssh login shell, which must be PowerShell. Close it when done.
+// NewSession runs scripts in host's ssh login shell, which must be PowerShell 7, since gitrepo.FetchAgentCopies uses
+// ForEach-Object -Parallel. Close it when done.
 func NewSession(host string) *Session {
 	return newSession(host, func() *exec.Cmd {
 		// BatchMode makes ssh fail instead of asking for a passphrase or a host key over the TUI. The connection stays

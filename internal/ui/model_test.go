@@ -211,6 +211,8 @@ func TestPullInTheOverview(t *testing.T) {
 	t.Run("aRowWithNoUpstreamIsNotPulled", aRowWithNoUpstreamIsNotPulled)
 	t.Run("aRowWhoseUpstreamWasDeletedIsExplained", aRowWhoseUpstreamWasDeletedIsExplained)
 	t.Run("aFinishedRowIsSwitchedThoughItTracksNoUpstream", aFinishedRowIsSwitchedThoughItTracksNoUpstream)
+	t.Run("aRowSharingACloneWithASyncingRowIsNotPulled", aRowSharingACloneWithASyncingRowIsNotPulled)
+	t.Run("aRowSharingACloneWithASyncingRowIsNotRebased", aRowSharingACloneWithASyncingRowIsNotRebased)
 }
 
 func theRowShowsPullingUntilItsResult(t *testing.T) {
@@ -277,6 +279,34 @@ func aFinishedRowIsSwitchedThoughItTracksNoUpstream(t *testing.T) {
 	require.False(t, model.footer.isError)
 }
 
+func aRowSharingACloneWithASyncingRowIsNotPulled(t *testing.T) {
+	model := overviewOfWorkTrees(t).withSyncing([]string{"C:/dev/worktrees/desktop-edge-win/fix-dns"}, "pulling...")
+	model = update(t, model, tea.KeyPressMsg{Code: 'j', Text: "j"})
+
+	next, cmd := model.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	model = asModel(t, next)
+
+	require.Nil(t, cmd)
+	require.Len(t, model.syncing, 1)
+	require.True(t, model.footer.isError)
+	require.Equal(t, "worktrees/desktop-edge-win/fix-proxy shares a clone with worktrees/desktop-edge-win/fix-dns, "+
+		"which is syncing", model.footer.text)
+}
+
+func aRowSharingACloneWithASyncingRowIsNotRebased(t *testing.T) {
+	model := overviewOfWorkTrees(t).withSyncing([]string{"C:/dev/worktrees/desktop-edge-win/fix-dns"}, "pulling...")
+	model = update(t, model, tea.KeyPressMsg{Code: 'j', Text: "j"})
+
+	next, cmd := model.Update(tea.KeyPressMsg{Code: 'R', Text: "R"})
+	model = asModel(t, next)
+
+	require.Nil(t, cmd)
+	require.Len(t, model.syncing, 1)
+	require.True(t, model.footer.isError)
+	require.Equal(t, "worktrees/desktop-edge-win/fix-proxy shares a clone with worktrees/desktop-edge-win/fix-dns, "+
+		"which is syncing", model.footer.text)
+}
+
 func TestSyncAllInTheOverview(t *testing.T) {
 	t.Run("theFooterShowsSyncAll", theFooterShowsSyncAll)
 	t.Run("lowercaseFStartsNoSync", lowercaseFStartsNoSync)
@@ -284,6 +314,7 @@ func TestSyncAllInTheOverview(t *testing.T) {
 	t.Run("aSyncThatPulledNamesThePulledRows", aSyncThatPulledNamesThePulledRows)
 	t.Run("aSyncThatPulledNothingSaysSo", aSyncThatPulledNothingSaysSo)
 	t.Run("aSyncCountsTheRowsSkippedForChanges", aSyncCountsTheRowsSkippedForChanges)
+	t.Run("syncAllRefusesTheRowsSharingACloneWithASyncingRow", syncAllRefusesTheRowsSharingACloneWithASyncingRow)
 }
 
 func theFooterShowsSyncAll(t *testing.T) {
@@ -357,6 +388,21 @@ func aSyncCountsTheRowsSkippedForChanges(t *testing.T) {
 		rows: []repositoryRow{}, pulled: []string{"first"}, skippedWithChanges: 1, failures: []string{}})
 
 	require.Equal(t, "synced every repository, pulled first, skipped 1 with changes", model.footer.text)
+}
+
+func syncAllRefusesTheRowsSharingACloneWithASyncingRow(t *testing.T) {
+	model := overviewOfWorkTrees(t).withSyncing([]string{"C:/dev/worktrees/desktop-edge-win/fix-dns"}, "pulling...")
+
+	next, cmd := model.Update(tea.KeyPressMsg{Code: 'F', Text: "F"})
+	model = asModel(t, next)
+
+	require.NotNil(t, cmd)
+	require.Len(t, model.syncing, 2)
+	require.Equal(t, "syncing...", model.syncing["C:/dev/ziti"])
+	require.True(t, model.footer.isError)
+	require.Equal(t, "desktop-edge-win shares a clone with worktrees/desktop-edge-win/fix-dns, which is syncing, "+
+		"worktrees/desktop-edge-win/fix-proxy shares a clone with worktrees/desktop-edge-win/fix-dns, which is syncing",
+		model.footer.text)
 }
 
 func TestPushInTheOverview(t *testing.T) {

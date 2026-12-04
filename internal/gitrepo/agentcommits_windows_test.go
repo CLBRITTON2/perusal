@@ -238,9 +238,9 @@ func ownerAndAgentCopies(t *testing.T) (string, string) {
 	return owner, agent
 }
 
-// powershell.exe stands in for the VM's ssh login shell, as agenthost.Session.Run runs a script there.
+// pwsh.exe stands in for the VM's ssh login shell, as agenthost.Session.Run runs a script there.
 func runLocalScript(ctx context.Context, script string) ([]byte, error) {
-	command := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	command := exec.CommandContext(ctx, "pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	output, err := command.Output()
@@ -399,30 +399,79 @@ func refusesACopyWhoseHeadMovedSinceItWasRead(t *testing.T) {
 	assertFileHolds(t, sideFile, "side\n")
 }
 
-func TestFetchAgentCopy(t *testing.T) {
+func TestFetchAgentCopies(t *testing.T) {
 	t.Run("fetchesOriginInTheCopy", fetchesOriginInTheCopy)
+	t.Run("leavesACopyAtTheCommitUnfetched", leavesACopyAtTheCommitUnfetched)
 	t.Run("reportsAMissingCopy", reportsAMissingCopy)
+	t.Run("fetchesACloneAndItsWorkTreeWithoutALockFailure", fetchesACloneAndItsWorkTreeWithoutALockFailure)
+	t.Run("reportsAFailedFetchInItsCopyOnly", reportsAFailedFetchInItsCopyOnly)
 }
 
 func fetchesOriginInTheCopy(t *testing.T) {
 	owner, agent := ownerAndAgentClonesOfOrigin(t)
 	pushed := pushOwnerCommit(t, owner)
 
-	exists, err := FetchAgentCopy(context.Background(), runLocalScript, agent)
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{agent}, []string{pushed})
 
 	require.NoError(t, err)
-	require.True(t, exists)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: false, Err: nil}}, fetches)
 	originMain := revParse(t, agent, "origin/main")
 	require.Equal(t, pushed, originMain)
+}
+
+func leavesACopyAtTheCommitUnfetched(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	agentHead := revParse(t, agent, "HEAD")
+	pushOwnerCommit(t, owner)
+
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{agent}, []string{agentHead})
+
+	require.NoError(t, err)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: true, Err: nil}}, fetches)
+	originMain := revParse(t, agent, "origin/main")
+	require.Equal(t, agentHead, originMain)
 }
 
 func reportsAMissingCopy(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 
-	exists, err := FetchAgentCopy(context.Background(), runLocalScript, missing)
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{missing}, []string{"0123456"})
 
 	require.NoError(t, err)
-	require.False(t, exists)
+	require.Equal(t, []AgentCopyFetch{{Missing: true, AtCommit: false, Err: nil}}, fetches)
+}
+
+func fetchesACloneAndItsWorkTreeWithoutALockFailure(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	side := filepath.Join(t.TempDir(), "side")
+	runSteps(t, agent, [][]string{{"worktree", "add", "-b", "side", side}})
+	pushed := pushOwnerCommit(t, owner)
+
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{agent, side},
+		[]string{pushed, pushed})
+
+	require.NoError(t, err)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: false, Err: nil},
+		{Missing: false, AtCommit: false, Err: nil}}, fetches)
+	originMain := revParse(t, side, "origin/main")
+	require.Equal(t, pushed, originMain)
+}
+
+func reportsAFailedFetchInItsCopyOnly(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	_, broken := ownerAndAgentClonesOfOrigin(t)
+	runSteps(t, broken, [][]string{{"remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing")}})
+	pushed := pushOwnerCommit(t, owner)
+
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{broken, agent},
+		[]string{pushed, pushed})
+
+	require.NoError(t, err)
+	require.Len(t, fetches, 2)
+	require.ErrorContains(t, fetches[0].Err, "fetch origin in the agent's copy "+broken+": git fetch origin exited with")
+	require.NoError(t, fetches[1].Err)
+	originMain := revParse(t, agent, "origin/main")
+	require.Equal(t, pushed, originMain)
 }
 
 func TestFastForwardAgentCopy(t *testing.T) {

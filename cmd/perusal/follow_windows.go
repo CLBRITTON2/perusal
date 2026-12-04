@@ -78,8 +78,9 @@ func follow(rules focus.Rules) (followErr error) {
 			followErr = errors.Join(followErr, pollSession.Close(), popupSession.Close())
 		}()
 		takeLock := &sync.Mutex{}
+		lastSyncAll := &focus.LastSyncAll{}
 		results, takeFailures, ownerStateFailures = focus.FollowAgentHost(ctx, rules, pollSession,
-			agentHostWaitTimeout, ui.ReadOwnerWorkTree, takeLock)
+			agentHostWaitTimeout, ui.ReadOwnerWorkTree, takeLock, lastSyncAll)
 		createWorkTree = func(ctx context.Context, missing focus.MissingWorkTree) (string, error) {
 			return focus.CreateWorkTree(ctx, rules, popupSession, missing)
 		}
@@ -91,10 +92,10 @@ func follow(rules focus.Rules) (followErr error) {
 			RemoveWorkTree: func(ctx context.Context, ownerClone string, agentWorkTree gitrepo.AgentWorkTree) error {
 				return focus.RemoveAgentWorkTree(ctx, rules, popupSession, ownerClone, agentWorkTree)
 			},
-			MoveCopyToOwnerHead: func(ctx context.Context, ownerWorkTree gitrepo.Repository, branch string,
-				commit string) error {
-				return focus.MoveAgentCopyToOwnerHead(ctx, rules, popupSession, takeLock, ownerWorkTree, branch, commit)
+			MoveCopiesToOwnerHeads: func(ctx context.Context, heads []focus.OwnerHead) ([]error, error) {
+				return focus.MoveAgentCopiesToOwnerHeads(ctx, rules, popupSession, takeLock, heads)
 			},
+			RecordSyncAll: lastSyncAll.Record,
 		}
 	}
 	statePath, err := viewStatePath()

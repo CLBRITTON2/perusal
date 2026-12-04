@@ -530,6 +530,81 @@ func refusesADivergedBranch(t *testing.T) {
 	require.Equal(t, before, after)
 }
 
+func TestFastForwardToUpstream(t *testing.T) {
+	t.Run("movesToTheFetchedUpstream", movesToTheFetchedUpstream)
+	t.Run("fastForwardRefusesADivergedBranch", fastForwardRefusesADivergedBranch)
+}
+
+func movesToTheFetchedUpstream(t *testing.T) {
+	clone, otherClone := cloneBehindOther(t)
+	repository := Repository{Dir: clone}
+	require.NoError(t, repository.FetchFrom(context.Background(), "origin"))
+
+	err := repository.FastForwardToUpstream(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, revParse(t, otherClone, "HEAD"), revParse(t, clone, "HEAD"))
+}
+
+func fastForwardRefusesADivergedBranch(t *testing.T) {
+	clone, _ := cloneBehindOther(t)
+	runSteps(t, clone, [][]string{
+		{"-C", clone, "fetch"},
+		{"-C", clone, "commit", "--allow-empty", "--message", "Local"},
+	})
+	before := revParse(t, clone, "HEAD")
+
+	err := Repository{Dir: clone}.FastForwardToUpstream(context.Background())
+
+	require.Error(t, err)
+	require.Equal(t, before, revParse(t, clone, "HEAD"))
+}
+
+func TestFetchRemote(t *testing.T) {
+	t.Run("isTheBranchsUpstreamRemote", isTheBranchsUpstreamRemote)
+	t.Run("isOriginForABranchTrackingNothing", isOriginForABranchTrackingNothing)
+	t.Run("isOriginForADetachedHead", isOriginForADetachedHead)
+}
+
+func isTheBranchsUpstreamRemote(t *testing.T) {
+	remote, clone := pushedClone(t)
+	runSteps(t, clone, [][]string{
+		{"-C", clone, "remote", "add", "fork", remote},
+		{"-C", clone, "fetch", "fork"},
+		{"-C", clone, "switch", "--create", "topic", "--track", "fork/main"},
+	})
+
+	fetchRemote, err := Repository{Dir: clone}.FetchRemote(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, "fork", fetchRemote)
+}
+
+func isOriginForABranchTrackingNothing(t *testing.T) {
+	remote, clone := pushedClone(t)
+	runSteps(t, clone, [][]string{
+		{"-C", clone, "remote", "add", "fork", remote},
+		{"-C", clone, "fetch", "fork"},
+		{"-C", clone, "branch", "--set-upstream-to", "fork/main", "main"},
+		{"-C", clone, "switch", "--create", "local", "--no-track"},
+	})
+
+	fetchRemote, err := Repository{Dir: clone}.FetchRemote(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, "origin", fetchRemote)
+}
+
+func isOriginForADetachedHead(t *testing.T) {
+	_, clone := pushedClone(t)
+	runSteps(t, clone, [][]string{{"-C", clone, "switch", "--detach"}})
+
+	fetchRemote, err := Repository{Dir: clone}.FetchRemote(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, "origin", fetchRemote)
+}
+
 func TestLogAheadAndBehindListTheCommitsOnEachSide(t *testing.T) {
 	clone, _ := cloneBehindOther(t)
 	runSteps(t, clone, [][]string{
