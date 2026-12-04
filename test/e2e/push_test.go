@@ -86,5 +86,5 @@ func pushToAMissingRemoteShowsGitsError(t *testing.T) {
 	perusal.SendKeys(t, "P")
 	perusal.WaitForText(t, "push main to origin/main")
 	perusal.SendKeys(t, "\r")
-	perusal.WaitForText(t, "does not appear to be a git repository")
+	perusal.WaitForText(t, "Could not read from remote repository")
 }
