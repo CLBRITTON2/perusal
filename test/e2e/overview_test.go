@@ -3,9 +3,15 @@
 package e2e_test
 
 import (
+	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/CLBRITTON2/perusal/test/e2e/testutil"
@@ -16,6 +22,8 @@ func TestOverview(t *testing.T) {
 	t.Run("refreshListsANewRepository", refreshListsANewRepository)
 	t.Run("tabLeavesTheFilterQuerySoJMovesTheSelection", tabLeavesTheFilterQuerySoJMovesTheSelection)
 	t.Run("arrowsMoveTheSelectionWhileFiltering", arrowsMoveTheSelectionWhileFiltering)
+	t.Run("aSecondOpenRunsOnlyGitStatusOnUnchangedRows", aSecondOpenRunsOnlyGitStatusOnUnchangedRows)
+	t.Run("aSecondOpenShowsTheChangesMadeOutside", aSecondOpenShowsTheChangesMadeOutside)
 }
 
 // alpha is focused and clean, beta clean and zulu has work. The selection stays on alpha, so j selects the second row,
@@ -120,4 +128,134 @@ func alphaAlpineAndZuluWithADraftInAlpine(t *testing.T) string {
 	}
 	testutil.WriteFile(t, filepath.Join(ownerDir, "alpine", "draft.txt"), "draft\n")
 	return ownerDir
+}
+
+// alpha is focused, so its status poll leaves it out of the git process count.
+func aSecondOpenRunsOnlyGitStatusOnUnchangedRows(t *testing.T) {
+	ownerDir := alphaAlpineAndZuluWithADraftInAlpine(t)
+	traceDir := t.TempDir()
+	perusal := startTracedPerusalOnTheOverview(t, ownerDir, traceDir, "1 changed")
+	perusal.SendKeys(t, "\x1b")
+	perusal.WaitForTextGone(t, "repositories")
+	tracedBefore := traceFiles(t, traceDir)
+
+	perusal.SendKeys(t, "o")
+	screen := perusal.WaitForText(t, "repositories")
+	verbs := func() map[string][]string {
+		return tracedGitVerbs(t, traceDir, tracedBefore, []string{"alpine", "zulu"})
+	}
+
+	require.NotContains(t, screen, "loading...")
+	require.Contains(t, screen, "1 changed")
+	want := map[string][]string{"alpine": {"status"}, "zulu": {"status"}}
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		assert.Equal(collect, want, verbs())
+	}, 10*time.Second, 100*time.Millisecond)
+	require.Never(t, func() bool {
+		return !reflect.DeepEqual(want, verbs())
+	}, time.Second, 100*time.Millisecond)
+}
+
+func aSecondOpenShowsTheChangesMadeOutside(t *testing.T) {
+	ownerDir := t.TempDir()
+	for _, name := range []string{"alpha", "alpine", "zulu"} {
+		testutil.CloneThroughBareOrigin(t, filepath.Join(ownerDir, name))
+	}
+	alpha := filepath.Join(ownerDir, "alpha")
+	alphaSide := filepath.Join(ownerDir, "alpha-side")
+	testutil.GitOutput(t, alpha, "worktree", "add", "-b", "side", alphaSide)
+	for _, name := range []string{"alpha", "alpine", "zulu"} {
+		testutil.DenyGuestWritesToGitDir(t, filepath.Join(ownerDir, name))
+	}
+	traceDir := t.TempDir()
+	perusal := startTracedPerusalOnTheOverview(t, ownerDir, traceDir, "nothing to pull")
+	perusal.SendKeys(t, "\x1b")
+	perusal.WaitForTextGone(t, "repositories")
+	testutil.CommitNewFile(t, filepath.Join(ownerDir, "alpine"), "outside.txt")
+	testutil.WriteFile(t, filepath.Join(ownerDir, "zulu", "edit.txt"), "edit\n")
+	testutil.GitOutput(t, alpha, "worktree", "remove", alphaSide)
+	tracedBefore := traceFiles(t, traceDir)
+
+	perusal.SendKeys(t, "o")
+	perusal.WaitForText(t, "↑1")
+	perusal.WaitForText(t, "1 changed")
+	screen := perusal.WaitForTextGone(t, "alpha-side")
+	zuluVerbs := func() []string {
+		return tracedGitVerbs(t, traceDir, tracedBefore, []string{"zulu"})["zulu"]
+	}
+
+	require.NotContains(t, screen, "loading...")
+	alpineVerbs := tracedGitVerbs(t, traceDir, tracedBefore, []string{"alpine"})["alpine"]
+	require.Greater(t, len(alpineVerbs), 1)
+	require.Never(t, func() bool {
+		return !slices.Equal([]string{"status"}, zuluVerbs())
+	}, time.Second, 100*time.Millisecond)
+}
+
+func startTracedPerusalOnTheOverview(t *testing.T, ownerDir string, traceDir string,
+	loadedText string) *testutil.Perusal {
+	t.Helper()
+	t.Setenv("GIT_TRACE2_PERF", traceDir)
+	perusal := startPerusalOnTheOverview(t, ownerDir, filepath.Join(ownerDir, "alpha"), 160, loadedText)
+	// The test's own git calls are left out of the trace.
+	err := os.Unsetenv("GIT_TRACE2_PERF")
+	require.NoError(t, err)
+	perusal.WaitForTextGone(t, "loading...")
+	return perusal
+}
+
+func tracedGitVerbs(t *testing.T, traceDir string, tracedBefore []string, workTrees []string) map[string][]string {
+	t.Helper()
+	verbs := map[string][]string{}
+	for _, file := range traceFiles(t, traceDir) {
+		if slices.Contains(tracedBefore, file) {
+			continue
+		}
+		verb, workTree := tracedGitCommand(t, filepath.Join(traceDir, file))
+		name := filepath.Base(workTree)
+		if slices.Contains(workTrees, name) {
+			verbs[name] = append(verbs[name], verb)
+		}
+	}
+	for name := range verbs {
+		slices.Sort(verbs[name])
+	}
+	return verbs
+}
+
+func traceFiles(t *testing.T, traceDir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(traceDir)
+	require.NoError(t, err)
+	files := []string{}
+	for _, entry := range entries {
+		files = append(files, entry.Name())
+	}
+	return files
+}
+
+// Reads the start and def_repo events of a GIT_TRACE2_PERF file.
+func tracedGitCommand(t *testing.T, traceFile string) (string, string) {
+	t.Helper()
+	trace, err := os.ReadFile(traceFile)
+	require.NoError(t, err)
+	verb := ""
+	workTree := ""
+	for line := range strings.Lines(string(trace)) {
+		fields := strings.Split(line, "|")
+		if len(fields) < 6 {
+			continue
+		}
+		value := strings.TrimSpace(fields[len(fields)-1])
+		switch strings.TrimSpace(fields[3]) {
+		case "start":
+			arguments := strings.Fields(value)
+			if len(arguments) > 1 {
+				verb = arguments[1]
+			}
+		case "def_repo":
+			workTree = strings.TrimPrefix(value, "worktree:")
+		}
+	}
+	return verb, workTree
 }

@@ -76,7 +76,7 @@ func review(repositoryPath string) error {
 	if err != nil {
 		return err
 	}
-	model, err := startingModel(func(context.Context) (focus.Found, error) {
+	model, err := startingModel(func(context.Context, []focus.FoundRepository) (focus.Found, error) {
 		return focus.Found{}, errors.New("the overview lists the repositories under the config's ownerDir, " +
 			"so it needs perusal follow")
 	}, func(ctx context.Context, dir string) (gitrepo.Repository, error) {

@@ -180,7 +180,7 @@ func TestEnterInTheOverviewReviewsTheSelectedRepository(t *testing.T) {
 }
 
 func TestEnterOnARefusedOverviewRowShowsWhy(t *testing.T) {
-	list := func(context.Context) (focus.Found, error) {
+	list := func(context.Context, []focus.FoundRepository) (focus.Found, error) {
 		return focus.Found{Repositories: []focus.FoundRepository{}, Refusals: []focus.FoundRefusal{
 			{RelativePath: "notes", Err: fmt.Errorf("list C:/dev/notes: %w", fs.ErrPermission)},
 			{RelativePath: "agents", Err: fmt.Errorf("%w: C:/dev/agents/.git has no deny", focus.ErrGitDirUnprotected)},
@@ -189,7 +189,7 @@ func TestEnterOnARefusedOverviewRowShowsWhy(t *testing.T) {
 	model := New(list, openAnything, nil, AgentHost{})
 	model = update(t, model, tea.WindowSizeMsg{Width: 120, Height: 30})
 	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
-	found := overviewRequest{findRepositories: list}.load()
+	found := overviewRequest{findRepositories: list, kept: []repositoryRow{}}.load()
 	model = update(t, model, found)
 	screen := plainScreen(model)
 
@@ -662,6 +662,69 @@ func overviewWithTwoRepositories(t *testing.T) Model {
 
 func foundAt(relativePath string, dir string) focus.FoundRepository {
 	return focus.FoundRepository{RelativePath: relativePath, Repository: gitrepo.Repository{Dir: dir}}
+}
+
+func TestReopenedOverview(t *testing.T) {
+	t.Run("handsTheFinderTheLastLoadedRows", handsTheFinderTheLastLoadedRows)
+	t.Run("keepsTheLastValuesOfARowFoundAgain", keepsTheLastValuesOfARowFoundAgain)
+	t.Run("refreshHandsTheFinderNoRows", refreshHandsTheFinderNoRows)
+}
+
+func handsTheFinderTheLastLoadedRows(t *testing.T) {
+	finder := &recordingFinder{lastFound: []focus.FoundRepository{}}
+	model := overviewFoundBy(t, finder)
+	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
+
+	_, load := model.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	load()
+
+	want := []focus.FoundRepository{foundAt("first", "C:/dev/first"), foundAt("org/elsewhere", "C:/dev/org/elsewhere")}
+	require.Equal(t, want, finder.lastFound)
+}
+
+func keepsTheLastValuesOfARowFoundAgain(t *testing.T) {
+	kept := repositoryRow{FoundRepository: foundAt("first", "C:/dev/first"), status: gitrepo.Status{Branch: "main"}}
+	findFirst := func(context.Context, []focus.FoundRepository) (focus.Found, error) {
+		return focus.Found{Repositories: []focus.FoundRepository{foundAt("first", "C:/dev/first")},
+			Refusals: []focus.FoundRefusal{}}, nil
+	}
+	request := overviewRequest{findRepositories: findFirst, kept: []repositoryRow{kept}}
+
+	loaded := request.load()
+
+	require.Equal(t, overviewMsg{rows: []overviewRow{kept}}, loaded)
+}
+
+func refreshHandsTheFinderNoRows(t *testing.T) {
+	finder := &recordingFinder{lastFound: []focus.FoundRepository{foundAt("stale", "C:/dev/stale")}}
+	model := overviewFoundBy(t, finder)
+
+	_, load := model.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+	load()
+
+	require.Empty(t, finder.lastFound)
+}
+
+// recordingFinder finds nothing and records the rows each call is handed.
+type recordingFinder struct {
+	lastFound []focus.FoundRepository
+}
+
+func (f *recordingFinder) find(_ context.Context, lastFound []focus.FoundRepository) (focus.Found, error) {
+	f.lastFound = lastFound
+	return focus.Found{Repositories: []focus.FoundRepository{}, Refusals: []focus.FoundRefusal{}}, nil
+}
+
+func overviewFoundBy(t *testing.T, finder *recordingFinder) Model {
+	t.Helper()
+	model := New(finder.find, openAnything, nil, AgentHost{})
+	model = update(t, model, tea.WindowSizeMsg{Width: 120, Height: 30})
+	model = update(t, model, focus.Focus{Repositories: []gitrepo.Repository{{Dir: "C:/dev/cwd"}}, Refusals: []error{}})
+	model = update(t, model, tea.KeyPressMsg{Code: 'o', Text: "o"})
+	return update(t, model, overviewMsg{rows: []overviewRow{
+		repositoryRow{FoundRepository: foundAt("first", "C:/dev/first")},
+		repositoryRow{FoundRepository: foundAt("org/elsewhere", "C:/dev/org/elsewhere")},
+	}})
 }
 
 func TestOverviewMouse(t *testing.T) {
@@ -1628,7 +1691,7 @@ func TestDiscardOpensOnTheSelectedFile(t *testing.T) {
 	require.Contains(t, popup, "back to HEAD")
 }
 
-func findNothing(context.Context) (focus.Found, error) {
+func findNothing(context.Context, []focus.FoundRepository) (focus.Found, error) {
 	return focus.Found{Repositories: []focus.FoundRepository{}, Refusals: []focus.FoundRefusal{}}, nil
 }
 

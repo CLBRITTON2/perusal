@@ -19,7 +19,8 @@ import (
 	"github.com/CLBRITTON2/perusal/internal/gitrepo"
 )
 
-type RepositoryFinder func(context.Context) (focus.Found, error)
+// RepositoryFinder opens again only the work trees lastFound lacks or whose git dir changed.
+type RepositoryFinder func(ctx context.Context, lastFound []focus.FoundRepository) (focus.Found, error)
 
 const overviewCommitLimit = 50
 
@@ -31,9 +32,11 @@ type overviewRow interface {
 // commitsBehindDefault counts the commits HEAD lacks from defaultBranch, and stays 0 when defaultBranch is the
 // upstream, whose count the status already holds. commitsOnNoRemote is counted only for an unpublished branch.
 // finished is a branch p leaves for the default branch. outgoing holds the commits P sends and incoming those p
-// brings, newest first and at most overviewCommitLimit of each.
+// brings, newest first and at most overviewCommitLimit of each. stamps are the git state files as they were just
+// before the row loaded, so the next open can tell whether only uncommitted edits changed since.
 type repositoryRow struct {
 	focus.FoundRepository
+	stamps               []gitrepo.FileStamp
 	status               gitrepo.Status
 	defaultBranch        gitrepo.RemoteBranch
 	commitsBehindDefault int
@@ -100,7 +103,7 @@ func (r pullRequest) pull() tea.Msg {
 	if err := r.found.Repository.Pull(context.Background()); err != nil {
 		return syncFailureMsg{dir: dir, err: err}
 	}
-	row, err := loadOverviewRow(context.Background(), r.found)
+	row, err := loadStampedOverviewRow(context.Background(), r.found)
 	if err != nil {
 		return syncFailureMsg{dir: dir, err: err}
 	}
@@ -117,7 +120,7 @@ func (r rebaseRequest) rebase() tea.Msg {
 	if err != nil {
 		return syncFailureMsg{dir: dir, err: err}
 	}
-	row, err := loadOverviewRow(context.Background(), r.found)
+	row, err := loadStampedOverviewRow(context.Background(), r.found)
 	if err != nil {
 		return syncFailureMsg{dir: dir, err: err}
 	}
@@ -249,7 +252,7 @@ func syncFetchedRow(ctx context.Context, repository focus.FoundRepository) synce
 			return syncedRow{row: repositoryRow{}, pulled: false, err: err}
 		}
 	}
-	row, err := loadOverviewRow(ctx, repository)
+	row, err := loadStampedOverviewRow(ctx, repository)
 	return syncedRow{row: row, pulled: pullable && err == nil, err: err}
 }
 
@@ -270,10 +273,37 @@ type overviewRowRequest struct {
 }
 
 func (r overviewRowRequest) load() tea.Msg {
-	row, err := loadOverviewRow(context.Background(), r.found)
+	row, err := loadStampedOverviewRow(context.Background(), r.found)
 	if err != nil {
 		return overviewRowFailureMsg{dir: r.found.Repository.Dir, err: err}
 	}
+	return overviewRowMsg{row: row}
+}
+
+// overviewRowRefreshRequest brings a row an earlier open loaded up to date. A row whose git state files are unchanged
+// reads only its status, since an uncommitted edit changes none of them, and keeps its logs and counts.
+type overviewRowRefreshRequest struct {
+	kept repositoryRow
+}
+
+func (r overviewRowRefreshRequest) refresh() tea.Msg {
+	dir := r.kept.Repository.Dir
+	stamps, err := r.kept.Repository.StateFileStamps()
+	if err != nil {
+		return overviewRowFailureMsg{dir: dir, err: err}
+	}
+	if !slices.Equal(stamps, r.kept.stamps) {
+		return overviewRowRequest{found: r.kept.FoundRepository}.load()
+	}
+	workTreeStatus, err := r.kept.Repository.Status(context.Background())
+	if err != nil {
+		return overviewRowFailureMsg{dir: dir, err: err}
+	}
+	row := r.kept
+	row.status = workTreeStatus
+	// finished was read only for a clean work tree, which an edit since leaves.
+	row.finished = row.finished && mayBeFinished(workTreeStatus, row.defaultBranch)
+	row.loadedAt = time.Now()
 	return overviewRowMsg{row: row}
 }
 
@@ -289,18 +319,34 @@ func (r switchRequest) switchAndPull() tea.Msg {
 	return pullRequest{found: r.found}.pull()
 }
 
+// kept are rows an earlier open loaded. Each work tree the finder finds again lists its kept row instead of a pending
+// one.
 type overviewRequest struct {
 	findRepositories RepositoryFinder
+	kept             []repositoryRow
 }
 
 func (r overviewRequest) load() tea.Msg {
-	found, err := r.findRepositories(context.Background())
+	lastFound := []focus.FoundRepository{}
+	for _, row := range r.kept {
+		lastFound = append(lastFound, row.FoundRepository)
+	}
+	found, err := r.findRepositories(context.Background(), lastFound)
 	if err != nil {
 		return overviewFailureMsg{err: err}
 	}
 	rows := []overviewRow{}
 	for _, repository := range found.Repositories {
-		rows = append(rows, pendingRow{FoundRepository: repository})
+		keptIndex := slices.IndexFunc(r.kept, func(row repositoryRow) bool {
+			return row.Repository == repository.Repository
+		})
+		if keptIndex < 0 {
+			rows = append(rows, pendingRow{FoundRepository: repository})
+			continue
+		}
+		keptRow := r.kept[keptIndex]
+		keptRow.FoundRepository = repository
+		rows = append(rows, keptRow)
 	}
 	for _, refused := range found.Refusals {
 		rows = append(rows, refusedRow{FoundRefusal: refused})
@@ -360,6 +406,21 @@ func ReadOwnerWorkTree(ctx context.Context, found focus.FoundRepository) (focus.
 		BehindDefault:    row.commitsBehindDefault,
 		MergedInto:       mergedInto,
 	}, nil
+}
+
+// loadStampedOverviewRow stamps the git state files before the load, so a change made during it shows on the next
+// open.
+func loadStampedOverviewRow(ctx context.Context, found focus.FoundRepository) (repositoryRow, error) {
+	stamps, err := found.Repository.StateFileStamps()
+	if err != nil {
+		return repositoryRow{}, err
+	}
+	row, err := loadOverviewRow(ctx, found)
+	if err != nil {
+		return repositoryRow{}, err
+	}
+	row.stamps = stamps
+	return row, nil
 }
 
 func loadOverviewRow(ctx context.Context, found focus.FoundRepository) (repositoryRow, error) {
@@ -439,21 +500,52 @@ func (r pendingRow) relativePath() string {
 	return r.RelativePath
 }
 
+// openOverview lists the rows of the last open at once, in the order a fresh open lists them, and refreshes the loaded
+// ones once the finder answers.
 func (m Model) openOverview() (tea.Model, tea.Cmd) {
+	kept := []repositoryRow{}
+	for _, row := range m.overviewRows {
+		loaded, isLoaded := row.(repositoryRow)
+		if isLoaded {
+			kept = append(kept, loaded)
+		}
+	}
+	listed := slices.SortedFunc(slices.Values(m.overviewRows), func(a overviewRow, b overviewRow) int {
+		return strings.Compare(a.relativePath(), b.relativePath())
+	})
 	m.mode = modeOverview
 	m.overview = selectableList[overviewRow]{rows: []overviewRow{}}
 	m.overviewRows = []overviewRow{}
 	m.overviewQuery.Reset()
 	m.overviewQuery.Blur()
 	m.sortingByWorkOnLastLoad = m.sortingOverviewByWork
-	return m, overviewRequest{findRepositories: m.findRepositories}.load
+	load := overviewRequest{findRepositories: m.findRepositories, kept: kept}.load
+	if len(listed) == 0 {
+		return m, load
+	}
+	return m.withOverviewListed(listed).withOverviewSortedOnLastLoad(), load
+}
+
+// Each pending row loads on its own, so the table shows before the slowest repository is done, and each row an
+// earlier open loaded refreshes.
+func (m Model) withOverviewLoaded(msg overviewMsg) (tea.Model, tea.Cmd) {
+	m = m.withOverviewListed(msg.rows)
+	loads := []tea.Cmd{}
+	for _, row := range m.overviewRows {
+		switch typedRow := row.(type) {
+		case pendingRow:
+			loads = append(loads, overviewRowRequest{found: typedRow.FoundRepository}.load)
+		case repositoryRow:
+			loads = append(loads, overviewRowRefreshRequest{kept: typedRow}.refresh)
+		}
+	}
+	return m, tea.Batch(loads...)
 }
 
 // Lists the focused repositories first and keeps the selected repository on a refresh, or else selects the one under
 // review, so enter right away keeps it. A refresh keeps the order of the rows already listed, so a sort survives it,
-// and lists the new ones after them. Each pending row loads on its own, so the table shows before the slowest
-// repository is done.
-func (m Model) withOverviewLoaded(msg overviewMsg) (tea.Model, tea.Cmd) {
+// and lists the new ones after them.
+func (m Model) withOverviewListed(listed []overviewRow) Model {
 	listedIndexes := map[string]int{}
 	for index, row := range m.overviewRows {
 		listedIndexes[row.relativePath()] = index
@@ -465,7 +557,7 @@ func (m Model) withOverviewLoaded(msg overviewMsg) (tea.Model, tea.Cmd) {
 		}
 		return index
 	}
-	rows := slices.Clone(msg.rows)
+	rows := slices.Clone(listed)
 	slices.SortStableFunc(rows, func(a overviewRow, b overviewRow) int {
 		return cmp.Or(cmp.Compare(m.focusRank(a), m.focusRank(b)), cmp.Compare(listedRank(a), listedRank(b)))
 	})
@@ -481,14 +573,7 @@ func (m Model) withOverviewLoaded(msg overviewMsg) (tea.Model, tea.Cmd) {
 	shown := m.shownOverviewRows()
 	loadedOverview := selectableList[overviewRow]{loaded: true, rows: shown, selected: 0, offset: 0}
 	m.overview = loadedOverview.withSelected(slices.IndexFunc(shown, isRowAt(selectedDir)))
-	loads := []tea.Cmd{}
-	for _, row := range rows {
-		pending, isPending := row.(pendingRow)
-		if isPending {
-			loads = append(loads, overviewRowRequest{found: pending.FoundRepository}.load)
-		}
-	}
-	return m.withListScrolled(), tea.Batch(loads...)
+	return m.withListScrolled()
 }
 
 // A row git fails on while pending leaves the table, and a reloaded one keeps its last load.
@@ -694,7 +779,7 @@ func (m Model) updateOverview(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, deleteWorkTreeKey):
 		return m.withSelectedRepository(m.deleteWorkTreeRow)
 	case key.Matches(msg, refreshKey):
-		return m, overviewRequest{findRepositories: m.findRepositories}.load
+		return m, overviewRequest{findRepositories: m.findRepositories, kept: []repositoryRow{}}.load
 	}
 	return m, nil
 }
@@ -934,7 +1019,7 @@ func (m Model) reloadOverview() tea.Cmd {
 	if m.mode != modeOverview {
 		return nil
 	}
-	return overviewRequest{findRepositories: m.findRepositories}.load
+	return overviewRequest{findRepositories: m.findRepositories, kept: []repositoryRow{}}.load
 }
 
 func (m Model) reloadOverviewRow(dir string) tea.Cmd {

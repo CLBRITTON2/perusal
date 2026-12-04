@@ -53,22 +53,7 @@ type stampedOwnerWorkTree struct {
 // which copies exist in one script.
 func scanOwnerDir(ctx context.Context, rules Rules, run func(ctx context.Context, script string) ([]byte, error),
 	last ownerScan) (ownerScan, error) {
-	opened := map[string]gitrepo.Repository{}
-	for _, repository := range last.found.Repositories {
-		opened[repository.RelativePath] = repository.Repository
-	}
-	found, err := findRepositories(ctx, rules, func(ctx context.Context, relativePath string, dir string) (
-		gitrepo.Repository, error) {
-		gitDir, err := checkedGitDir(rules, dir)
-		if err != nil {
-			return gitrepo.Repository{}, err
-		}
-		repository, isOpened := opened[relativePath]
-		if isOpened && repository.GitDir == gitDir {
-			return repository, nil
-		}
-		return gitrepo.Open(ctx, gitrepo.Repository{Dir: dir, GitDir: gitDir})
-	})
+	found, err := FindRepositories(ctx, rules, last.found.Repositories)
 	if err != nil {
 		return ownerScan{}, err
 	}

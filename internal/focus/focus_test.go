@@ -356,7 +356,7 @@ func TestFindRepositoriesRefusesAnUnprotectedOne(t *testing.T) {
 	mustMkdir(t, filepath.Join(devDir, "notes"))
 	rules := guestRules(t, devDir, "")
 
-	got, err := FindRepositories(context.Background(), rules)
+	got, err := FindRepositories(context.Background(), rules, []FoundRepository{})
 
 	require.NoError(t, err)
 	require.Len(t, got.Repositories, 1)
@@ -378,7 +378,7 @@ func TestFindRepositoriesSkipsANestedOne(t *testing.T) {
 	denyGuests(t, filepath.Join(vendored, ".git"), deniedWriteMask)
 	rules := guestRules(t, devDir, "")
 
-	got, err := FindRepositories(context.Background(), rules)
+	got, err := FindRepositories(context.Background(), rules, []FoundRepository{})
 
 	require.NoError(t, err)
 	require.Len(t, got.Repositories, 1)
@@ -391,7 +391,7 @@ func TestFindRepositoriesListsAnUnprotectedOneForAnAgentHost(t *testing.T) {
 	repositoryWithWorkTree(t, devDir)
 	rules := agentHostRules(t, agentDevDir, devDir)
 
-	got, err := FindRepositories(context.Background(), rules)
+	got, err := FindRepositories(context.Background(), rules, []FoundRepository{})
 
 	require.NoError(t, err)
 	require.Len(t, got.Repositories, 2)
@@ -404,12 +404,29 @@ func TestFindRepositoriesListsALinkedWorkTree(t *testing.T) {
 	denyGuests(t, filepath.Join(repository, ".git"), deniedWriteMask)
 	rules := guestRules(t, devDir, "")
 
-	got, err := FindRepositories(context.Background(), rules)
+	got, err := FindRepositories(context.Background(), rules, []FoundRepository{})
 
 	require.NoError(t, err)
 	require.Len(t, got.Repositories, 2)
 	require.Equal(t, "repo-side", got.Repositories[1].RelativePath)
 	require.Empty(t, got.Refusals)
+}
+
+func TestFindRepositoriesReusesTheRepositoryFoundForAnUnchangedGitDir(t *testing.T) {
+	devDir := t.TempDir()
+	repository, _ := repositoryWithWorkTree(t, devDir)
+	denyGuests(t, filepath.Join(repository, ".git"), deniedWriteMask)
+	rules := guestRules(t, devDir, "")
+	lastFound, err := FindRepositories(context.Background(), rules, []FoundRepository{})
+	require.NoError(t, err)
+	// Open would find the side work tree's real top level, so only the last found repository carries this one.
+	cachedSideDir := filepath.Join(devDir, "cached-side")
+	lastFound.Repositories[1].Repository.Dir = cachedSideDir
+
+	got, err := FindRepositories(context.Background(), rules, lastFound.Repositories)
+
+	require.NoError(t, err)
+	require.Equal(t, cachedSideDir, got.Repositories[1].Repository.Dir)
 }
 
 func TestLinkedWorkTree(t *testing.T) {

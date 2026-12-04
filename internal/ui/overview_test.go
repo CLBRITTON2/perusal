@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/CLBRITTON2/perusal/internal/focus"
+	"github.com/CLBRITTON2/perusal/internal/gitrepo"
 )
 
 func TestReadOwnerWorkTree(t *testing.T) {
@@ -92,6 +93,23 @@ func listsTheFirstFiftyChangedFilesAndCountsThemAll(t *testing.T) {
 	require.Equal(t, "new49.txt", workTree.ChangedFiles[49])
 	require.Equal(t, 51, workTree.ChangedFileCount)
 	require.Equal(t, "origin/main", workTree.MergedInto)
+}
+
+// The squash-merged branch loads as finished, which p would leave for main, uncommitted edit and all.
+func TestARefreshedRowWithAnEditSinceItsLoadIsNotFinished(t *testing.T) {
+	clone := squashMergedBranchWithAGoneUpstream(t)
+	workRepository := focus.FoundRepository{RelativePath: "work",
+		Repository: gitrepo.Repository{Dir: clone, GitDir: filepath.Join(clone, ".git")}}
+	kept, err := loadStampedOverviewRow(context.Background(), workRepository)
+	require.NoError(t, err)
+	require.True(t, kept.finished)
+	err = os.WriteFile(filepath.Join(clone, "lexer.go"), []byte("package parser\n"), 0o600)
+	require.NoError(t, err)
+
+	refreshed := overviewRowRefreshRequest{kept: kept}.refresh()
+
+	require.IsType(t, overviewRowMsg{}, refreshed)
+	require.False(t, refreshed.(overviewRowMsg).row.finished)
 }
 
 func squashMergedBranchWithAGoneUpstream(t *testing.T) string {

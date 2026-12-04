@@ -102,8 +102,8 @@ func follow(rules focus.Rules) (followErr error) {
 	if err != nil {
 		return err
 	}
-	model, err := startingModel(func(ctx context.Context) (focus.Found, error) {
-		return focus.FindRepositories(ctx, rules)
+	model, err := startingModel(func(ctx context.Context, lastFound []focus.FoundRepository) (focus.Found, error) {
+		return focus.FindRepositories(ctx, rules, lastFound)
 	}, func(ctx context.Context, dir string) (gitrepo.Repository, error) {
 		return focus.OpenWorkTree(ctx, rules, dir)
 	}, createWorkTree, agentHost, statePath)

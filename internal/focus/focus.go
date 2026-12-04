@@ -211,18 +211,13 @@ func resolvePath(ctx context.Context, rules Rules, agentPath string) (gitrepo.Re
 }
 
 // FindRepositories lists every work tree under the owner directory, checked as resolve checks a focused one. It does
-// not look inside a work tree, so a nested one is not listed.
-func FindRepositories(ctx context.Context, rules Rules) (Found, error) {
-	return findRepositories(ctx, rules, func(ctx context.Context, relativePath string, dir string) (gitrepo.Repository,
-		error) {
-		return openWorkTree(ctx, rules, dir)
-	})
-}
-
-// findRepositories is FindRepositories opening each work tree with open, which gets its forward slash path relative to
-// the owner directory and its directory.
-func findRepositories(ctx context.Context, rules Rules, open func(ctx context.Context, relativePath string,
-	dir string) (gitrepo.Repository, error)) (Found, error) {
+// not look inside a work tree, so a nested one is not listed. A work tree in lastFound whose checked git dir is
+// unchanged is not opened again, since each open starts git.
+func FindRepositories(ctx context.Context, rules Rules, lastFound []FoundRepository) (Found, error) {
+	lastOpened := map[string]gitrepo.Repository{}
+	for _, repository := range lastFound {
+		lastOpened[repository.RelativePath] = repository.Repository
+	}
 	type uncheckedWorkTree struct {
 		relativePath string
 		dir          string
@@ -265,7 +260,17 @@ func findRepositories(ctx context.Context, rules Rules, open func(ctx context.Co
 	var group sync.WaitGroup
 	for index, workTree := range workTrees {
 		group.Go(func() {
-			opened[index], errs[index] = open(ctx, workTree.relativePath, workTree.dir)
+			gitDir, err := checkedGitDir(rules, workTree.dir)
+			if err != nil {
+				errs[index] = err
+				return
+			}
+			repository, isOpened := lastOpened[workTree.relativePath]
+			if isOpened && repository.GitDir == gitDir {
+				opened[index] = repository
+				return
+			}
+			opened[index], errs[index] = gitrepo.Open(ctx, gitrepo.Repository{Dir: workTree.dir, GitDir: gitDir})
 		})
 	}
 	group.Wait()
