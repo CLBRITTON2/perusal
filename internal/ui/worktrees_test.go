@@ -670,7 +670,8 @@ func repoSideDeleteCheck(removeAgentWorkTree func(ctx context.Context, ownerClon
 			row:        workTrees[1],
 			folder:     "repo-side",
 			ownerClone: "C:/dev/repo",
-			agentHost:  AgentHost{Name: "claude-vm", ReadWorkTree: nil, RemoveWorkTree: removeAgentWorkTree},
+			agentHost: AgentHost{Name: "claude-vm", ReadWorkTree: nil, RemoveWorkTree: removeAgentWorkTree,
+				MoveCopyToOwnerHead: nil},
 			agentWorkTree: gitrepo.AgentWorkTree{
 				Dir:    "C:/agent/dev/repo-side",
 				Exists: true,

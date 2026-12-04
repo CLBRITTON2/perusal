@@ -35,6 +35,7 @@ perusal -repo <dir>  # review the repository <dir> is in
 | `d` `f` `u` | fullscreen, whole file, unified diff |
 | `b` `w` | branches, work trees |
 | `o` | overview of every repository (follow mode) |
+| `F` | in the overview, sync all: fetch every repository and fast-forward each clean one that is only behind |
 | `?` | every key |
 | `q` | quit |
 

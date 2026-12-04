@@ -398,3 +398,71 @@ func refusesACopyWhoseHeadMovedSinceItWasRead(t *testing.T) {
 	sideFile := filepath.Join(side, "side.txt")
 	assertFileHolds(t, sideFile, "side\n")
 }
+
+func TestFetchAgentCopy(t *testing.T) {
+	t.Run("fetchesOriginInTheCopy", fetchesOriginInTheCopy)
+	t.Run("reportsAMissingCopy", reportsAMissingCopy)
+}
+
+func fetchesOriginInTheCopy(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	pushed := pushOwnerCommit(t, owner)
+
+	exists, err := FetchAgentCopy(context.Background(), runLocalScript, agent)
+
+	require.NoError(t, err)
+	require.True(t, exists)
+	originMain := revParse(t, agent, "origin/main")
+	require.Equal(t, pushed, originMain)
+}
+
+func reportsAMissingCopy(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	exists, err := FetchAgentCopy(context.Background(), runLocalScript, missing)
+
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
+func TestFastForwardAgentCopy(t *testing.T) {
+	t.Run("skipsACopyWithItsOwnCommit", skipsACopyWithItsOwnCommit)
+	t.Run("skipsACopyLackingTheCommit", skipsACopyLackingTheCommit)
+}
+
+func skipsACopyWithItsOwnCommit(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	pushed := pushOwnerCommit(t, owner)
+	writeFile(t, filepath.Join(agent, "agent.txt"), "agent\n")
+	commitAll(t, agent, "Agent")
+	runSteps(t, agent, [][]string{{"fetch", "origin"}})
+	before := revParse(t, agent, "HEAD")
+
+	merged, err := FastForwardAgentCopy(context.Background(), runLocalScript, agent, "main", pushed)
+
+	require.NoError(t, err)
+	require.False(t, merged)
+	agentHead := revParse(t, agent, "HEAD")
+	require.Equal(t, before, agentHead)
+}
+
+func skipsACopyLackingTheCommit(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	pushed := pushOwnerCommit(t, owner)
+	before := revParse(t, agent, "HEAD")
+
+	merged, err := FastForwardAgentCopy(context.Background(), runLocalScript, agent, "main", pushed)
+
+	require.NoError(t, err)
+	require.False(t, merged)
+	agentHead := revParse(t, agent, "HEAD")
+	require.Equal(t, before, agentHead)
+}
+
+func pushOwnerCommit(t *testing.T, owner string) string {
+	t.Helper()
+	writeFile(t, filepath.Join(owner, "a.txt"), "owner\n")
+	commitAll(t, owner, "Owner")
+	runSteps(t, owner, [][]string{{"push", "origin", "main"}})
+	return revParse(t, owner, "HEAD")
+}

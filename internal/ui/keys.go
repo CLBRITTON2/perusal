@@ -33,8 +33,7 @@ var (
 	overviewKey       = key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "overview"))
 	openRepositoryKey = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open"))
 	pullKey           = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pull"))
-	fetchKey          = key.NewBinding(key.WithKeys("f"), key.WithHelp("f/F", "fetch"))
-	fetchAllKey       = key.NewBinding(key.WithKeys("F"))
+	syncAllKey        = key.NewBinding(key.WithKeys("F"), key.WithHelp("F", "sync all"))
 	rebaseKey         = key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "rebase"))
 	cherryPickKey     = key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "cherry-pick to main"))
 	confirmPickKey    = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "cherry-pick"))
@@ -92,7 +91,7 @@ var (
 	diffKeys    = []key.Binding{scrollDownKey, nextChangeKey, fullscreenKey, wholeFileKey, unifiedKey}
 	reviewKeys  = []key.Binding{commitKey, pushKey, switchViewKey, stashesKey, branchesKey, workTreesKey, overviewKey,
 		quitKey}
-	overviewKeys = []key.Binding{searchKey, openRepositoryKey, fetchKey, pullKey, rebaseKey, pushKey, cherryPickKey,
+	overviewKeys = []key.Binding{searchKey, openRepositoryKey, syncAllKey, pullKey, rebaseKey, pushKey, cherryPickKey,
 		deleteWorkTreeKey, refreshKey, closeOverviewKey, quitKey}
 	// Not every key fits one line, so the footer leaves the rest to the key list.
 	reviewHelp   = []key.Binding{commitKey, pushKey, switchViewKey, keyListKey, quitKey}

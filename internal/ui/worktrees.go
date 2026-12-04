@@ -21,12 +21,13 @@ type RepositoryOpener func(ctx context.Context, dir string) (gitrepo.Repository,
 // WorkTreeCreator adds the owner's copy of an agent's worktree and returns the commit its branch starts at.
 type WorkTreeCreator func(ctx context.Context, missing focus.MissingWorkTree) (string, error)
 
-// AgentHost reads and removes the agent's copy of an owner work tree on the machine the agent works in. Its zero value
-// is no agent host, where the agent works in the owner's own work trees.
+// AgentHost reads, removes and moves the agent's copy of an owner work tree on the machine the agent works in. Its zero
+// value is no agent host, where the agent works in the owner's own work trees.
 type AgentHost struct {
-	Name           string
-	ReadWorkTree   func(ctx context.Context, ownerWorkTree string) (gitrepo.AgentWorkTree, error)
-	RemoveWorkTree func(ctx context.Context, ownerClone string, agentWorkTree gitrepo.AgentWorkTree) error
+	Name                string
+	ReadWorkTree        func(ctx context.Context, ownerWorkTree string) (gitrepo.AgentWorkTree, error)
+	RemoveWorkTree      func(ctx context.Context, ownerClone string, agentWorkTree gitrepo.AgentWorkTree) error
+	MoveCopyToOwnerHead func(ctx context.Context, ownerWorkTree gitrepo.Repository, branch string, commit string) error
 }
 
 type workTreeCreateRequest struct {

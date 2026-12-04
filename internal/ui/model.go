@@ -163,7 +163,7 @@ type Model struct {
 	// re-sort once its last pending row loads.
 	sortingOverviewByWork   bool
 	sortingByWorkOnLastLoad bool
-	// syncing maps the Dir of each repository an overview pull, fetch or rebase is running in to what its row shows.
+	// syncing maps the Dir of each repository an overview pull, sync or rebase is running in to what its row shows.
 	syncing      map[string]string
 	branches     branchList
 	workTreeList selectableList[workTreeRow]
@@ -474,8 +474,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.withFooterNotice("popped " + msg.ref), m.reloadStatus()
 	case syncedMsg:
 		return m.withOverviewSynced(msg)
-	case fetchedAllMsg:
-		return m.withOverviewFetchedAll(msg)
+	case syncedAllMsg:
+		return m.withOverviewSyncedAll(msg)
 	case overviewRowMsg:
 		return m.withOverviewRow(msg.row).withOverviewSortedOnLastLoad(), nil
 	case overviewRowFailureMsg:

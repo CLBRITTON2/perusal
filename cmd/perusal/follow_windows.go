@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -76,8 +77,9 @@ func follow(rules focus.Rules) (followErr error) {
 			cancel()
 			followErr = errors.Join(followErr, pollSession.Close(), popupSession.Close())
 		}()
+		takeLock := &sync.Mutex{}
 		results, takeFailures, ownerStateFailures = focus.FollowAgentHost(ctx, rules, pollSession,
-			agentHostWaitTimeout, ui.ReadOwnerWorkTree)
+			agentHostWaitTimeout, ui.ReadOwnerWorkTree, takeLock)
 		createWorkTree = func(ctx context.Context, missing focus.MissingWorkTree) (string, error) {
 			return focus.CreateWorkTree(ctx, rules, popupSession, missing)
 		}
@@ -88,6 +90,10 @@ func follow(rules focus.Rules) (followErr error) {
 			},
 			RemoveWorkTree: func(ctx context.Context, ownerClone string, agentWorkTree gitrepo.AgentWorkTree) error {
 				return focus.RemoveAgentWorkTree(ctx, rules, popupSession, ownerClone, agentWorkTree)
+			},
+			MoveCopyToOwnerHead: func(ctx context.Context, ownerWorkTree gitrepo.Repository, branch string,
+				commit string) error {
+				return focus.MoveAgentCopyToOwnerHead(ctx, rules, popupSession, takeLock, ownerWorkTree, branch, commit)
 			},
 		}
 	}

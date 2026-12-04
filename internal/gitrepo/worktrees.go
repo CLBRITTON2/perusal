@@ -53,5 +53,5 @@ func (r Repository) RemoveWorkTree(ctx context.Context, workTree WorkTree) error
 	if err := r.DeleteBranch(ctx, workTree.Branch); err != nil {
 		return err
 	}
-	return r.run(ctx, "update-ref", "-d", agentTakenRef("refs/heads/"+workTree.Branch))
+	return r.DeleteTakenCommit(ctx, workTree.Branch)
 }

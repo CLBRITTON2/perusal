@@ -61,17 +61,20 @@ type overviewFailureMsg struct {
 	err error
 }
 
-// notice is the footer text for the pull or fetch that loaded row.
+// notice is the footer text for the pull or rebase that loaded row.
 type syncedMsg struct {
 	row    repositoryRow
 	notice string
 }
 
-// dirs are every repository the fetch ran in, failed or not.
-type fetchedAllMsg struct {
-	dirs     []string
-	rows     []repositoryRow
-	failures []string
+// dirs are every repository the sync ran in, failed or not. pulled holds the relative paths of the rows it pulled, and
+// skippedWithChanges counts the rows it would have pulled but for uncommitted changes.
+type syncedAllMsg struct {
+	dirs               []string
+	rows               []repositoryRow
+	pulled             []string
+	skippedWithChanges int
+	failures           []string
 }
 
 type overviewRowMsg struct {
@@ -121,49 +124,66 @@ func (r rebaseRequest) rebase() tea.Msg {
 	return syncedMsg{row: row, notice: "rebased " + r.found.RelativePath + " onto " + base.Ref}
 }
 
-type fetchRequest struct {
-	found focus.FoundRepository
+type syncAllRequest struct {
+	found     []focus.FoundRepository
+	agentHost AgentHost
 }
 
-func (r fetchRequest) fetch() tea.Msg {
-	row, err := fetchRow(r.found)
-	if err != nil {
-		return syncFailureMsg{dir: r.found.Repository.Dir, err: err}
-	}
-	return syncedMsg{row: row, notice: "fetched " + r.found.RelativePath}
-}
-
-type fetchAllRequest struct {
-	found []focus.FoundRepository
-}
-
-func (r fetchAllRequest) fetchAll() tea.Msg {
+func (r syncAllRequest) syncAll() tea.Msg {
+	ctx := context.Background()
 	results := make([]repositoryRow, len(r.found))
+	pulled := make([]bool, len(r.found))
 	errs := make([]error, len(r.found))
 	var group sync.WaitGroup
 	for index, repository := range r.found {
 		group.Go(func() {
-			results[index], errs[index] = fetchRow(repository)
+			if errs[index] = repository.Repository.Fetch(ctx); errs[index] != nil {
+				return
+			}
+			row, err := loadOverviewRow(ctx, repository)
+			pullable := err == nil && len(row.status.Files) == 0 && fastForwardable(row.status)
+			if pullable {
+				if err = repository.Repository.Pull(ctx); err == nil {
+					pulled[index] = true
+					row, err = loadOverviewRow(ctx, repository)
+				}
+			}
+			results[index], errs[index] = row, err
 		})
 	}
 	group.Wait()
-	rows := []repositoryRow{}
-	failures := []string{}
+	msg := syncedAllMsg{dirs: dirsOf(r.found), rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0,
+		failures: []string{}}
 	for index, row := range results {
-		if errs[index] != nil {
-			failures = append(failures, errs[index].Error())
-		} else {
-			rows = append(rows, row)
+		switch {
+		case errs[index] != nil:
+			msg.failures = append(msg.failures, errs[index].Error())
+			continue
+		case pulled[index]:
+			msg.pulled = append(msg.pulled, row.RelativePath)
+		case len(row.status.Files) > 0 && fastForwardable(row.status):
+			msg.skippedWithChanges++
+		}
+		msg.rows = append(msg.rows, row)
+	}
+	if r.agentHost.Name == "" {
+		return msg
+	}
+	for _, row := range msg.rows {
+		onCleanBranch := len(row.status.Files) == 0 && row.status.Branch != "" && row.status.HasCommits
+		if !onCleanBranch {
+			continue
+		}
+		err := r.agentHost.MoveCopyToOwnerHead(ctx, row.Repository, row.status.Branch, row.status.Head)
+		if err != nil {
+			msg.failures = append(msg.failures, r.agentHost.Name+" "+row.RelativePath+": "+err.Error())
 		}
 	}
-	return fetchedAllMsg{dirs: dirsOf(r.found), rows: rows, failures: failures}
+	return msg
 }
 
-func fetchRow(found focus.FoundRepository) (repositoryRow, error) {
-	if err := found.Repository.Fetch(context.Background()); err != nil {
-		return repositoryRow{}, err
-	}
-	return loadOverviewRow(context.Background(), found)
+func fastForwardable(status gitrepo.Status) bool {
+	return status.Upstream != "" && !status.UpstreamGone && status.Ahead == 0 && status.Behind > 0
 }
 
 func dirsOf(found []focus.FoundRepository) []string {
@@ -590,10 +610,8 @@ func (m Model) updateOverview(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.withOverviewRows(m.overviewRows), nil
 	case key.Matches(msg, openRepositoryKey):
 		return m.withSelectedRepository(m.openRepositoryRow)
-	case key.Matches(msg, fetchKey):
-		return m.withSelectedRepository(m.fetchRepositoryRow)
-	case key.Matches(msg, fetchAllKey):
-		return m.fetchAll()
+	case key.Matches(msg, syncAllKey):
+		return m.syncAll()
 	case key.Matches(msg, pullKey):
 		return m.withSelectedRepository(m.pullRepositoryRow)
 	case key.Matches(msg, rebaseKey):
@@ -768,15 +786,8 @@ func (m Model) rebaseRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
 	return m.withSyncing([]string{row.Repository.Dir}, "rebasing..."), rebaseRequest{found: row.FoundRepository}.rebase
 }
 
-func (m Model) fetchRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
-	if m.syncing[row.Repository.Dir] != "" {
-		return m, nil
-	}
-	return m.withSyncing([]string{row.Repository.Dir}, "fetching..."), fetchRequest{found: row.FoundRepository}.fetch
-}
-
-// Skips the repositories a pull or fetch is already running in.
-func (m Model) fetchAll() (tea.Model, tea.Cmd) {
+// Skips the repositories a pull, sync or rebase is already running in.
+func (m Model) syncAll() (tea.Model, tea.Cmd) {
 	found := []focus.FoundRepository{}
 	for _, row := range m.overviewRows {
 		foundRow, isRepository := row.(repositoryRow)
@@ -787,7 +798,7 @@ func (m Model) fetchAll() (tea.Model, tea.Cmd) {
 	if len(found) == 0 {
 		return m, nil
 	}
-	return m.withSyncing(dirsOf(found), "fetching..."), fetchAllRequest{found: found}.fetchAll
+	return m.withSyncing(dirsOf(found), "syncing..."), syncAllRequest{found: found, agentHost: m.agentHost}.syncAll
 }
 
 func (m Model) withSyncing(dirs []string, text string) Model {
@@ -838,15 +849,24 @@ func (m Model) withOverviewSynced(msg syncedMsg) (tea.Model, tea.Cmd) {
 	return m, m.reloadStatus()
 }
 
-func (m Model) withOverviewFetchedAll(msg fetchedAllMsg) (tea.Model, tea.Cmd) {
+func (m Model) withOverviewSyncedAll(msg syncedAllMsg) (tea.Model, tea.Cmd) {
 	m.syncing = withoutDirs(m.syncing, msg.dirs)
 	for _, row := range msg.rows {
 		m = m.withOverviewRow(row)
 	}
 	if len(msg.failures) > 0 {
-		m = m.withFooterError("fetch failed: " + strings.Join(msg.failures, ", "))
+		m = m.withFooterError("sync failed: " + strings.Join(msg.failures, ", "))
 	} else {
-		m = m.withFooterNotice("fetched every repository")
+		notice := "synced every repository, "
+		if len(msg.pulled) == 0 {
+			notice += "nothing to pull"
+		} else {
+			notice += "pulled " + strings.Join(msg.pulled, ", ")
+		}
+		if msg.skippedWithChanges > 0 {
+			notice += ", skipped " + strconv.Itoa(msg.skippedWithChanges) + " with changes"
+		}
+		m = m.withFooterNotice(notice)
 	}
 	if !slices.Contains(msg.dirs, m.repository.Dir) {
 		return m, nil

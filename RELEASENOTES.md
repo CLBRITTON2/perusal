@@ -6,6 +6,11 @@ release go under `## [Unreleased]`, renamed to the version when it is tagged.
 
 ## [Unreleased]
 
+- `F` in the overview syncs all: it fetches every repository, then pulls each one with no uncommitted changes that is
+  only behind its upstream, and never switches branches. The footer names the pulled repositories and counts those
+  skipped for changes. With `agentHost`, it also fast-forwards the agent host's copy of each clean repository to the
+  owner's commit when that copy is clean, on the same branch and behind it, and the next take sees no new commits.
+  The overview's `f`, which fetched the selected repository, is gone: `p` fetches before it pulls.
 - `perusal follow` with `agentHost` writes the state of each work tree under `ownerDir` whose clone the agent's host
   also has (branch, HEAD, uncommitted files, upstream counts, the last taken commit) as JSON to `ownerStateFile` there
   every 15 seconds and after each take, and shows a failed write in the footer. It runs git again only in the work

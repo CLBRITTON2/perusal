@@ -28,6 +28,10 @@ func TestFollow(t *testing.T) {
 	t.Run("configWithAnUnknownKeyFailsNamingTheKey", configWithAnUnknownKeyFailsNamingTheKey)
 	t.Run("missingConfigFailsNamingItsPath", missingConfigFailsNamingItsPath)
 	t.Run("confirmCreatesTheAgentsWorkTreeInTheOwnerCopy", confirmCreatesTheAgentsWorkTreeInTheOwnerCopy)
+	t.Run("syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing", syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing)
+	t.Run("syncAllLeavesAnAgentCopyWithChanges", syncAllLeavesAnAgentCopyWithChanges)
+	t.Run("syncAllLeavesAnAgentCopyOnAnotherBranch", syncAllLeavesAnAgentCopyOnAnotherBranch)
+	t.Run("syncAllNamesTheAgentHostAndPathOfAFailedFetch", syncAllNamesTheAgentHostAndPathOfAFailedFetch)
 }
 
 // While a repository is under review, a new focus waits for the terminal to lose focus, which "\x1b[O" reports.
@@ -164,6 +168,89 @@ func confirmCreatesTheAgentsWorkTreeInTheOwnerCopy(t *testing.T) {
 	require.Contains(t, workTrees, ownerWorkTree)
 	branch := testutil.GitOutput(t, ownerWorkTree, "branch", "--show-current")
 	require.Equal(t, "feature", branch)
+}
+
+func syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing(t *testing.T) {
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	// As an earlier take leaves it.
+	testutil.GitOutput(t, ownerClone, "update-ref", "refs/perusal/taken/heads/main", "HEAD")
+	pushed := pushCommitToTheOrigin(t, ownerClone)
+	perusal := startFollowOnTheOverview(t, config)
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository, pulled project")
+	agentHead := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	require.Equal(t, pushed, agentHead)
+	taken := testutil.GitOutput(t, ownerClone, "rev-parse", "refs/perusal/taken/heads/main")
+	require.Equal(t, pushed, taken)
+	require.Never(t, func() bool {
+		return testutil.GitOutput(t, ownerClone, "status", "--porcelain") != ""
+	}, 3*time.Second, 100*time.Millisecond)
+	testutil.CommitNewFile(t, agentClone, "agent.txt")
+	require.Eventually(t, func() bool {
+		return testutil.GitOutput(t, ownerClone, "status", "--porcelain") != ""
+	}, 10*time.Second, 100*time.Millisecond)
+	ownerStatus := testutil.GitOutput(t, ownerClone, "status", "--porcelain")
+	require.Equal(t, "?? agent.txt", ownerStatus)
+}
+
+func syncAllLeavesAnAgentCopyWithChanges(t *testing.T) {
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	agentHead := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	testutil.GitOutput(t, ownerClone, "update-ref", "refs/perusal/taken/heads/main", "HEAD")
+	testutil.WriteFile(t, filepath.Join(agentClone, "scratch.txt"), "scratch\n")
+	pushCommitToTheOrigin(t, ownerClone)
+	perusal := startFollowOnTheOverview(t, config)
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository, pulled project")
+	agentHeadAfterSync := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	require.Equal(t, agentHead, agentHeadAfterSync)
+	taken := testutil.GitOutput(t, ownerClone, "rev-parse", "refs/perusal/taken/heads/main")
+	require.Equal(t, agentHead, taken)
+}
+
+func syncAllLeavesAnAgentCopyOnAnotherBranch(t *testing.T) {
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	agentHead := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	testutil.GitOutput(t, agentClone, "switch", "--create", "other")
+	pushCommitToTheOrigin(t, ownerClone)
+	perusal := startFollowOnTheOverview(t, config)
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository, pulled project")
+	agentHeadAfterSync := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	require.Equal(t, agentHead, agentHeadAfterSync)
+	takenRefs := testutil.GitOutput(t, ownerClone, "for-each-ref", "refs/perusal/taken/heads/main")
+	require.Empty(t, takenRefs)
+}
+
+func syncAllNamesTheAgentHostAndPathOfAFailedFetch(t *testing.T) {
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	pushed := pushCommitToTheOrigin(t, ownerClone)
+	testutil.GitOutput(t, agentClone, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing"))
+	perusal := startFollowOnTheOverview(t, config)
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "sync failed: agent-host project: fetch origin in the agent's copy")
+	ownerHead := testutil.GitOutput(t, ownerClone, "rev-parse", "HEAD")
+	require.Equal(t, pushed, ownerHead)
+}
+
+func pushCommitToTheOrigin(t *testing.T, clone string) string {
+	t.Helper()
+	bare := testutil.GitOutput(t, clone, "remote", "get-url", "origin")
+	return testutil.PushCommitFromAnotherClone(t, bare, "remote.txt")
+}
+
+// The owner state file is written by the first scan that pairs the clones, so the poll is taking by then.
+func startFollowOnTheOverview(t *testing.T, config focus.Config) *testutil.Perusal {
+	t.Helper()
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 160, 40)
+	perusal.WaitForText(t, "working tree clean")
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		assert.FileExists(collect, config.OwnerStateFile)
+	}, 10*time.Second, 100*time.Millisecond)
+	perusal.SendKeys(t, "o")
+	perusal.WaitForText(t, "repositories")
+	perusal.WaitForTextGone(t, "loading...")
+	return perusal
 }
 
 // agentHost reaches this machine through the ssh stand-in.

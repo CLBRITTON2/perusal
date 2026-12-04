@@ -277,40 +277,86 @@ func aFinishedRowIsSwitchedThoughItTracksNoUpstream(t *testing.T) {
 	require.False(t, model.footer.isError)
 }
 
-func TestFetchInTheOverview(t *testing.T) {
-	t.Run("fetchesOnlyTheSelectedRow", fetchesOnlyTheSelectedRow)
-	t.Run("fetchAllFetchesEveryRepositoryAndNamesTheFailures", fetchAllFetchesEveryRepositoryAndNamesTheFailures)
+func TestSyncAllInTheOverview(t *testing.T) {
+	t.Run("theFooterShowsSyncAll", theFooterShowsSyncAll)
+	t.Run("lowercaseFStartsNoSync", lowercaseFStartsNoSync)
+	t.Run("aFailedSyncNamesEachFailure", aFailedSyncNamesEachFailure)
+	t.Run("aSyncThatPulledNamesThePulledRows", aSyncThatPulledNamesThePulledRows)
+	t.Run("aSyncThatPulledNothingSaysSo", aSyncThatPulledNothingSaysSo)
+	t.Run("aSyncCountsTheRowsSkippedForChanges", aSyncCountsTheRowsSkippedForChanges)
 }
 
-func fetchesOnlyTheSelectedRow(t *testing.T) {
+func theFooterShowsSyncAll(t *testing.T) {
+	overview := overviewWithTwoRepositories(t)
+
+	screen := plainScreen(overview)
+
+	require.Contains(t, screen, "F sync all")
+	require.Contains(t, screen, "p pull")
+	require.NotContains(t, screen, "f/F fetch")
+}
+
+func lowercaseFStartsNoSync(t *testing.T) {
 	overview := overviewWithTwoRepositories(t)
 
 	next, cmd := overview.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
 	model := asModel(t, next)
 
-	require.NotNil(t, cmd)
-	require.Equal(t, map[string]string{"C:/dev/first": "fetching..."}, model.syncing)
+	require.Nil(t, cmd)
+	require.Empty(t, model.syncing)
 }
 
-func fetchAllFetchesEveryRepositoryAndNamesTheFailures(t *testing.T) {
+func aFailedSyncNamesEachFailure(t *testing.T) {
 	overview := overviewWithTwoRepositories(t)
 	next, cmd := overview.Update(tea.KeyPressMsg{Code: 'F', Text: "F"})
 	model := asModel(t, next)
-	fetching := plainScreen(model)
-	fetched := repositoryRow{
+	syncing := plainScreen(model)
+	synced := repositoryRow{
 		FoundRepository: foundAt("first", "C:/dev/first"),
-		status:          gitrepo.Status{Branch: "main", Tracking: gitrepo.Tracking{Upstream: "origin/main", Behind: 5}},
+		status:          gitrepo.Status{Branch: "main", Tracking: gitrepo.Tracking{Upstream: "origin/main"}},
 	}
 
-	model = update(t, model, fetchedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
-		rows: []repositoryRow{fetched}, failures: []string{"run git fetch --prune in C:/dev/org/elsewhere: exit status 128"}})
+	model = update(t, model, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
+		rows: []repositoryRow{synced}, pulled: []string{"first"}, skippedWithChanges: 0,
+		failures: []string{"run git fetch --prune in C:/dev/org/elsewhere: exit status 128",
+			"agent-host org/elsewhere: exit status 1"}})
 
-	fetchingCount := strings.Count(fetching, "fetching...")
+	syncingCount := strings.Count(syncing, "syncing...")
 	require.NotNil(t, cmd)
-	require.Equal(t, 2, fetchingCount, fetching)
-	require.Equal(t, fetched, model.overview.rows[0])
+	require.Equal(t, 2, syncingCount, syncing)
+	require.Equal(t, synced, model.overview.rows[0])
 	require.Empty(t, model.syncing)
-	require.Equal(t, "fetch failed: run git fetch --prune in C:/dev/org/elsewhere: exit status 128", model.footer.text)
+	require.True(t, model.footer.isError)
+	require.Equal(t, "sync failed: run git fetch --prune in C:/dev/org/elsewhere: exit status 128, "+
+		"agent-host org/elsewhere: exit status 1", model.footer.text)
+}
+
+func aSyncThatPulledNamesThePulledRows(t *testing.T) {
+	overview := overviewWithTwoRepositories(t)
+
+	model := update(t, overview, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
+		rows: []repositoryRow{}, pulled: []string{"first", "org/elsewhere"}, skippedWithChanges: 0, failures: []string{}})
+
+	require.False(t, model.footer.isError)
+	require.Equal(t, "synced every repository, pulled first, org/elsewhere", model.footer.text)
+}
+
+func aSyncThatPulledNothingSaysSo(t *testing.T) {
+	overview := overviewWithTwoRepositories(t)
+
+	model := update(t, overview, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
+		rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0, failures: []string{}})
+
+	require.Equal(t, "synced every repository, nothing to pull", model.footer.text)
+}
+
+func aSyncCountsTheRowsSkippedForChanges(t *testing.T) {
+	overview := overviewWithTwoRepositories(t)
+
+	model := update(t, overview, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
+		rows: []repositoryRow{}, pulled: []string{"first"}, skippedWithChanges: 1, failures: []string{}})
+
+	require.Equal(t, "synced every repository, pulled first, skipped 1 with changes", model.footer.text)
 }
 
 func TestPushInTheOverview(t *testing.T) {
@@ -625,7 +671,7 @@ func TestOverviewFilter(t *testing.T) {
 	t.Run("escClearsAKeptFilterThenClosesTheOverview", escClearsAKeptFilterThenClosesTheOverview)
 	t.Run("aQueryMatchingNothingSaysSo", aQueryMatchingNothingSaysSo)
 	t.Run("reopeningTheOverviewShowsEveryRow", reopeningTheOverviewShowsEveryRow)
-	t.Run("fetchAllFetchesTheRowsTheFilterHides", fetchAllFetchesTheRowsTheFilterHides)
+	t.Run("syncAllSyncsTheRowsTheFilterHides", syncAllSyncsTheRowsTheFilterHides)
 }
 
 func keepsTheRowsHoldingTheQuerysCharactersInOrder(t *testing.T) {
@@ -859,7 +905,7 @@ func reopeningTheOverviewShowsEveryRow(t *testing.T) {
 	require.Empty(t, query)
 }
 
-func fetchAllFetchesTheRowsTheFilterHides(t *testing.T) {
+func syncAllSyncsTheRowsTheFilterHides(t *testing.T) {
 	overview := overviewOfWorkTrees(t)
 	model := typeText(t, overview, "/dns")
 	model = update(t, model, tea.KeyPressMsg{Code: tea.KeyTab})

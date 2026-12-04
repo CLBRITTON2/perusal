@@ -25,13 +25,14 @@ import (
 // changes and every 15 seconds. When the failed takes and refused paired work trees change, it sends their errors
 // joined on the second channel, and an empty string once every take succeeds again. While a focused path has no owner
 // copy, it resolves the focus file every poll, so a worktree the owner adds, by hand or with CreateWorkTree, is picked
-// up with no change to the focus file. Every channel closes when ctx ends.
+// up with no change to the focus file. Each take holds takeLock. Every channel closes when ctx ends.
 func FollowAgentHost(ctx context.Context, rules Rules, session *agenthost.Session, waitTimeout time.Duration,
-	readOwnerWorkTree OwnerWorkTreeReader) (<-chan Result, <-chan string, <-chan string) {
+	readOwnerWorkTree OwnerWorkTreeReader, takeLock *sync.Mutex) (<-chan Result, <-chan string, <-chan string) {
 	results := make(chan Result)
 	takeFailures := make(chan string)
 	ownerStateFailures := make(chan string)
-	go pollAgentHost(ctx, rules, session, waitTimeout, readOwnerWorkTree, results, takeFailures, ownerStateFailures)
+	go pollAgentHost(ctx, rules, session, waitTimeout, readOwnerWorkTree, takeLock, results, takeFailures,
+		ownerStateFailures)
 	return results, takeFailures, ownerStateFailures
 }
 
@@ -87,6 +88,40 @@ func RemoveAgentWorkTree(ctx context.Context, rules Rules, session *agenthost.Se
 		return err
 	}
 	return gitrepo.RemoveAgentWorkTree(ctx, session.Run, agentDirs[0], agentWorkTree)
+}
+
+// The taken ref names commit before the copy moves and gets its old value back when it does not, so the next take sees
+// no new agent commits. takeLock keeps a take that read the copy's old HEAD from taking it back after the ref moves.
+func MoveAgentCopyToOwnerHead(ctx context.Context, rules Rules, session *agenthost.Session, takeLock *sync.Mutex,
+	ownerWorkTree gitrepo.Repository, branch string, commit string) error {
+	agentDirs, err := agentCopyDirs(rules, []gitrepo.Repository{ownerWorkTree})
+	if err != nil {
+		return err
+	}
+	exists, err := gitrepo.FetchAgentCopy(ctx, session.Run, agentDirs[0])
+	if err != nil || !exists {
+		return err
+	}
+	takeLock.Lock()
+	defer takeLock.Unlock()
+	previousTaken, err := ownerWorkTree.TakenCommit(ctx, branch)
+	if err != nil {
+		return err
+	}
+	if err := ownerWorkTree.WriteTakenCommit(ctx, branch, commit); err != nil {
+		return err
+	}
+	merged, mergeErr := gitrepo.FastForwardAgentCopy(ctx, session.Run, agentDirs[0], branch, commit)
+	if merged {
+		return nil
+	}
+	var restoreErr error
+	if previousTaken == "" {
+		restoreErr = ownerWorkTree.DeleteTakenCommit(ctx, branch)
+	} else {
+		restoreErr = ownerWorkTree.WriteTakenCommit(ctx, branch, previousTaken)
+	}
+	return errors.Join(mergeErr, restoreErr)
 }
 
 // existingOnAgentHost keeps the missing worktrees whose agent copy is still on the agent host, since the focus file
@@ -145,7 +180,7 @@ func existingAgentDirs(ctx context.Context, run func(ctx context.Context, script
 }
 
 func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session, waitTimeout time.Duration,
-	readOwnerWorkTree OwnerWorkTreeReader, results chan<- Result, takeFailures chan<- string,
+	readOwnerWorkTree OwnerWorkTreeReader, takeLock *sync.Mutex, results chan<- Result, takeFailures chan<- string,
 	ownerStateFailures chan<- string) {
 	defer close(results)
 	defer close(takeFailures)
@@ -228,7 +263,9 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 				takenAgentDirs = append(takenAgentDirs, agentDir)
 			}
 		}
+		takeLock.Lock()
 		takeErrs, movedWorkTree := takeAgentCommits(ctx, rules, session, takenRepositories, takenAgentDirs)
+		takeLock.Unlock()
 		for index, agentDir := range takenAgentDirs {
 			if takeErrs[index] == nil {
 				delete(failedTakes, agentDir)

@@ -330,6 +330,63 @@ func RemoveAgentWorkTree(ctx context.Context, run func(ctx context.Context, scri
 	return nil
 }
 
+// FetchAgentCopy fetches origin in dir, the agent's copy, and reports whether dir exists.
+func FetchAgentCopy(ctx context.Context, run func(ctx context.Context, script string) ([]byte, error),
+	dir string) (bool, error) {
+	quotedDir := agenthost.QuotedString(dir)
+	output, err := run(ctx, "if (Test-Path -LiteralPath "+quotedDir+" -PathType Container) { "+
+		"$null = git -C "+quotedDir+" fetch origin; "+
+		"if ($LASTEXITCODE -ne 0) { throw ('git fetch origin exited with ' + $LASTEXITCODE) }; 'fetched' } "+
+		"else { 'missing' }")
+	if err != nil {
+		return false, fmt.Errorf("fetch origin in the agent's copy %s: %w", dir, err)
+	}
+	switch strings.TrimSpace(string(output)) {
+	case "fetched":
+		return true, nil
+	case "missing":
+		return false, nil
+	}
+	return false, fmt.Errorf("fetch origin in the agent's copy %s: want fetched or missing, got %q", dir, output)
+}
+
+// FastForwardAgentCopy runs merge --ff-only commit in dir, the agent's copy, when it has no uncommitted changes, has
+// branch checked out, and holds commit with its HEAD as an ancestor. It reports whether it ran the merge.
+func FastForwardAgentCopy(ctx context.Context, run func(ctx context.Context, script string) ([]byte, error),
+	dir string, branch string, commit string) (bool, error) {
+	quotedDir := agenthost.QuotedString(dir)
+	quotedCommit := agenthost.QuotedString(commit)
+	// Exit codes are checked by hand, as in agentHeadsScript. merge-base --is-ancestor exits 1 for no and above 1 on an
+	// error.
+	script := strings.Join([]string{
+		"$changes = git --no-optional-locks -C " + quotedDir + " status --porcelain",
+		"if ($LASTEXITCODE -ne 0) { throw ('git status exited with ' + $LASTEXITCODE) }",
+		"if ($changes) { 'skipped'; return }",
+		"$branch = [string](git -C " + quotedDir + " symbolic-ref --quiet HEAD)",
+		"if ($branch -cne " + agenthost.QuotedString("refs/heads/"+branch) + ") { 'skipped'; return }",
+		"git -C " + quotedDir + " cat-file -e (" + quotedCommit + " + '^{commit}') 2>$null",
+		"if ($LASTEXITCODE -ne 0) { 'skipped'; return }",
+		"git -C " + quotedDir + " merge-base --is-ancestor HEAD " + quotedCommit,
+		"if ($LASTEXITCODE -eq 1) { 'skipped'; return }",
+		"if ($LASTEXITCODE -ne 0) { throw ('git merge-base exited with ' + $LASTEXITCODE) }",
+		"$null = git -C " + quotedDir + " merge --ff-only " + quotedCommit,
+		"if ($LASTEXITCODE -ne 0) { throw ('git merge --ff-only exited with ' + $LASTEXITCODE) }",
+		"'merged'",
+	}, "; ")
+	output, err := run(ctx, script)
+	if err != nil {
+		return false, fmt.Errorf("fast-forward the agent's copy %s to %s: %w", dir, commit, err)
+	}
+	switch strings.TrimSpace(string(output)) {
+	case "merged":
+		return true, nil
+	case "skipped":
+		return false, nil
+	}
+	return false, fmt.Errorf("fast-forward the agent's copy %s to %s: want merged or skipped, got %q", dir, commit,
+		output)
+}
+
 func headName(branch string) string {
 	if branch == "" {
 		return "detached HEAD"
@@ -365,6 +422,14 @@ func (r Repository) moveWorkTree(ctx context.Context, from string, to string) (m
 
 func (r Repository) TakenCommit(ctx context.Context, branch string) (string, error) {
 	return r.optionalRevParse(ctx, agentTakenRef("refs/heads/"+branch))
+}
+
+func (r Repository) WriteTakenCommit(ctx context.Context, branch string, commit string) error {
+	return r.run(ctx, "update-ref", agentTakenRef("refs/heads/"+branch), commit)
+}
+
+func (r Repository) DeleteTakenCommit(ctx context.Context, branch string) error {
+	return r.run(ctx, "update-ref", "-d", agentTakenRef("refs/heads/"+branch))
 }
 
 // optionalRevParse is the commit ref names, or empty when ref does not exist.
