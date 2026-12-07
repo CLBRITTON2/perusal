@@ -1070,8 +1070,11 @@ func (m Model) selectLogRow(index int) (Model, tea.Cmd) {
 }
 
 func (m Model) withCommits(commits []gitrepo.Commit, loadedAt time.Time) (tea.Model, tea.Cmd) {
-	hash := m.selectedCommitHash()
-	index := slices.IndexFunc(commits, func(commit gitrepo.Commit) bool { return commit.Hash == hash })
+	index := 0
+	if m.selectedCommit != 0 || m.selectedCommitFile != commitRow {
+		hash := m.selectedCommitHash()
+		index = slices.IndexFunc(commits, func(commit gitrepo.Commit) bool { return commit.Hash == hash })
+	}
 	if index < 0 {
 		m.selectedCommitFile = commitRow
 	}
