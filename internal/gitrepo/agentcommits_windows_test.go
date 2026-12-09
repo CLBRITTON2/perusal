@@ -21,6 +21,79 @@ func TestTakeAgentCommits(t *testing.T) {
 	t.Run("skipsTheFetchWhenTheAgentsHeadIsTaken", skipsTheFetchWhenTheAgentsHeadIsTaken)
 	t.Run("refusesACommitNamingAPathInDotGit", refusesACommitNamingAPathInDotGit)
 	t.Run("refusesACommitWritingOverMaximumTakenBytes", refusesACommitWritingOverMaximumTakenBytes)
+	t.Run("showsEveryFileAsNewInARepositoryWithNoCommits", showsEveryFileAsNewInARepositoryWithNoCommits)
+	t.Run("takesTheNextCommitFromTheTakenRefAfterATakeIntoNoCommits",
+		takesTheNextCommitFromTheTakenRefAfterATakeIntoNoCommits)
+	t.Run("refusesACommitSharingNoHistoryWithTheOwnersHead", refusesACommitSharingNoHistoryWithTheOwnersHead)
+}
+
+func showsEveryFileAsNewInARepositoryWithNoCommits(t *testing.T) {
+	owner, agent := ownerWithNoCommitsAndAgent(t)
+
+	changed, err := takeAgentCommits(t, owner, agent)
+
+	require.NoError(t, err)
+	require.True(t, changed)
+	assertChangedFiles(t, owner, []FileStatus{
+		{Path: "one.txt", IndexStatus: '?', WorktreeStatus: '?'},
+		{Path: "two.txt", IndexStatus: '?', WorktreeStatus: '?'},
+	})
+	oneFile := filepath.Join(owner, "one.txt")
+	assertFileHolds(t, oneFile, "one\n")
+	twoFile := filepath.Join(owner, "two.txt")
+	assertFileHolds(t, twoFile, "two\n")
+	index := gitOutput(t, owner, "ls-files", "--stage")
+	require.Empty(t, index)
+	agentCommit := revParse(t, agent, "HEAD")
+	taken := revParse(t, owner, "refs/perusal/taken/heads/main")
+	require.Equal(t, agentCommit, taken)
+}
+
+// The owner's edit to two.txt survives only a move from the taken commit, whose two.txt the next commit keeps.
+func takesTheNextCommitFromTheTakenRefAfterATakeIntoNoCommits(t *testing.T) {
+	owner, agent := ownerWithNoCommitsAndAgent(t)
+	_, firstErr := takeAgentCommits(t, owner, agent)
+	require.NoError(t, firstErr)
+	writeFile(t, filepath.Join(owner, "two.txt"), "owner\n")
+	writeFile(t, filepath.Join(agent, "one.txt"), "agent again\n")
+	commitAll(t, agent, "Second")
+
+	changed, err := takeAgentCommits(t, owner, agent)
+
+	require.NoError(t, err)
+	require.True(t, changed)
+	oneFile := filepath.Join(owner, "one.txt")
+	assertFileHolds(t, oneFile, "agent again\n")
+	twoFile := filepath.Join(owner, "two.txt")
+	assertFileHolds(t, twoFile, "owner\n")
+	agentCommit := revParse(t, agent, "HEAD")
+	taken := revParse(t, owner, "refs/perusal/taken/heads/main")
+	require.Equal(t, agentCommit, taken)
+}
+
+func refusesACommitSharingNoHistoryWithTheOwnersHead(t *testing.T) {
+	owner, _ := ownerAndAgentCopies(t)
+	_, unrelated := ownerWithNoCommitsAndAgent(t)
+
+	changed, err := takeAgentCommits(t, owner, unrelated)
+
+	require.ErrorContains(t, err, "find where the agent's main branched from "+owner)
+	require.False(t, changed)
+	assertChangedFiles(t, owner, []FileStatus{})
+}
+
+// The owner's repository has no commits, and the agent's has one adding one.txt and two.txt.
+func ownerWithNoCommitsAndAgent(t *testing.T) (string, string) {
+	t.Helper()
+	useTestIdentity(t)
+	owner := t.TempDir()
+	agent := t.TempDir()
+	writeFile(t, filepath.Join(agent, "one.txt"), "one\n")
+	writeFile(t, filepath.Join(agent, "two.txt"), "two\n")
+	runSteps(t, owner, [][]string{{"init", "--initial-branch=main", owner}})
+	runSteps(t, agent, [][]string{{"init", "--initial-branch=main", agent}})
+	commitAll(t, agent, "Start")
+	return owner, agent
 }
 
 func refusesACommitWritingOverMaximumTakenBytes(t *testing.T) {

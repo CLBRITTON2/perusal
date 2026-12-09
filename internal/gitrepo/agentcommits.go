@@ -107,8 +107,8 @@ func agentTakenRef(branch string) string {
 
 // TakeAgentCommits brings the agent's commits on head's branch into r's work tree as unstaged changes, leaving r's
 // index and HEAD as they are. It fetches head's branch from remote, a git URL of the agent's copy, and moves r's work
-// tree from the agent's commit it last took on that branch, or the merge base with r's HEAD the first time, to the
-// fetched one.
+// tree from the agent's commit it last took on that branch, or the first time from the merge base with r's HEAD, or
+// the empty tree when r has no commits, to the fetched one.
 // It reports whether the work tree changed. git refuses the whole move when a file it changes differs from the commit
 // it moves from, as one the owner edited does, and the next call retries it.
 func (r Repository) TakeAgentCommits(ctx context.Context, remote string, head AgentHead) (bool, error) {
@@ -138,11 +138,17 @@ func (r Repository) TakeAgentCommits(ctx context.Context, remote string, head Ag
 	}
 	from := lastTaken
 	if from == "" {
-		output, err := r.git(ctx, "merge-base", "HEAD", commit)
-		if err != nil {
-			return false, fmt.Errorf("find where the agent's %s branched from %s: %w", headName(head.Branch), r.Dir, err)
+		if from, err = r.headOrEmptyTree(ctx); err != nil {
+			return false, err
 		}
-		from = strings.TrimSpace(string(output))
+		if from == "HEAD" {
+			output, err := r.git(ctx, "merge-base", "HEAD", commit)
+			if err != nil {
+				return false, fmt.Errorf("find where the agent's %s branched from %s: %w", headName(head.Branch), r.Dir,
+					err)
+			}
+			from = strings.TrimSpace(string(output))
+		}
 	}
 	diffOutput, err := r.git(ctx, "diff-tree", "-r", "-z", "--no-renames", from, commit)
 	if err != nil {

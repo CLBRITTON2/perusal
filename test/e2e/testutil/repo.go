@@ -52,10 +52,26 @@ func useTestIdentity(t *testing.T) {
 // CloneThroughBareOrigin returns the bare origin of clone, which holds the "Add notes" commit.
 func CloneThroughBareOrigin(t *testing.T, clone string) string {
 	t.Helper()
+	bare := BareOriginWithNotes(t)
+	GitOutput(t, bare, "clone", bare, clone)
+	return bare
+}
+
+// BareOriginWithNotes returns a bare repository holding the "Add notes" commit.
+func BareOriginWithNotes(t *testing.T) string {
+	t.Helper()
 	seed := RepositoryWithUnstagedChange(t)
 	bare := t.TempDir()
 	GitOutput(t, seed, "clone", "--bare", seed, bare)
-	GitOutput(t, seed, "clone", bare, clone)
+	return bare
+}
+
+// EmptyBareOrigin returns a bare repository with no commits, its HEAD on main.
+func EmptyBareOrigin(t *testing.T) string {
+	t.Helper()
+	useTestIdentity(t)
+	bare := t.TempDir()
+	GitOutput(t, bare, "init", "--bare", "--initial-branch=main")
 	return bare
 }
 

@@ -23,6 +23,7 @@ func TestFollow(t *testing.T) {
 	t.Run("repositoryOutsideAgentDirIsRefusedWithItsReason", repositoryOutsideAgentDirIsRefusedWithItsReason)
 	t.Run("gitDirTheAgentCanWriteIsRefusedWithItsReason", gitDirTheAgentCanWriteIsRefusedWithItsReason)
 	t.Run("agentCommitIsTakenAsUnstagedChanges", agentCommitIsTakenAsUnstagedChanges)
+	t.Run("agentCommitIsTakenIntoAnOwnerCloneWithNoCommits", agentCommitIsTakenIntoAnOwnerCloneWithNoCommits)
 	t.Run("agentHostErrorShowsUntilTheHostIsReachableAgain", agentHostErrorShowsUntilTheHostIsReachableAgain)
 	t.Run("configWithoutARequiredKeyFailsNamingTheKey", configWithoutARequiredKeyFailsNamingTheKey)
 	t.Run("configWithAnUnknownKeyFailsNamingTheKey", configWithAnUnknownKeyFailsNamingTheKey)
@@ -96,6 +97,19 @@ func agentCommitIsTakenAsUnstagedChanges(t *testing.T) {
 		}
 		assert.Equal(collect, agentCommit, ownerState.WorkTrees[0].TakenCommit)
 	}, 10*time.Second, 100*time.Millisecond)
+}
+
+func agentCommitIsTakenIntoAnOwnerCloneWithNoCommits(t *testing.T) {
+	bare := testutil.EmptyBareOrigin(t)
+	agentClone, ownerClone, config := agentAndOwnerClonesOf(t, bare)
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 160, 40)
+	perusal.WaitForText(t, "working tree clean")
+	agentCommit := testutil.CommitNewFile(t, agentClone, "agent.txt")
+	perusal.WaitForText(t, "agent.txt")
+	ownerStatus := testutil.GitOutput(t, ownerClone, "status", "--porcelain")
+	require.Equal(t, "?? agent.txt", ownerStatus)
+	takenCommit := testutil.GitOutput(t, ownerClone, "rev-parse", "refs/perusal/taken/heads/main")
+	require.Equal(t, agentCommit, takenCommit)
 }
 
 // The footer names the temp dirs, so the whole error needs a 400-wide screen.
@@ -336,14 +350,20 @@ func readOwnerState(collect *assert.CollectT, file string) (focus.OwnerState, bo
 	return ownerState, assert.NoError(collect, err)
 }
 
-// agentHost reaches this machine through the ssh stand-in.
 func agentAndOwnerClonesOfOneOrigin(t *testing.T) (string, string, focus.Config) {
+	t.Helper()
+	bare := testutil.BareOriginWithNotes(t)
+	return agentAndOwnerClonesOf(t, bare)
+}
+
+// agentHost reaches this machine through the ssh stand-in.
+func agentAndOwnerClonesOf(t *testing.T, bare string) (string, string, focus.Config) {
 	t.Helper()
 	root := t.TempDir()
 	agentDir := filepath.Join(root, "agent")
 	ownerDir := filepath.Join(root, "owner")
 	agentClone := filepath.Join(agentDir, "project")
-	bare := testutil.CloneThroughBareOrigin(t, agentClone)
+	testutil.GitOutput(t, root, "clone", bare, agentClone)
 	ownerClone := filepath.Join(ownerDir, "project")
 	testutil.GitOutput(t, root, "clone", bare, ownerClone)
 	focusFile := filepath.Join(root, "focus.txt")
