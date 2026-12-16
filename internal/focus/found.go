@@ -118,3 +118,10 @@ type OwnerWorkTree struct {
 }
 
 type OwnerWorkTreeReader func(ctx context.Context, found FoundRepository) (OwnerWorkTree, error)
+
+// OwnerHead is the commit an owner's work tree has checked out on Branch.
+type OwnerHead struct {
+	WorkTree gitrepo.Repository
+	Branch   string
+	Commit   string
+}

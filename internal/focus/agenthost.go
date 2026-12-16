@@ -92,13 +92,6 @@ func RemoveAgentWorkTree(ctx context.Context, rules Rules, session *agenthost.Se
 	return gitrepo.RemoveAgentWorkTree(ctx, session.Run, agentDirs[0], agentWorkTree)
 }
 
-// OwnerHead is the commit an owner's work tree has checked out on Branch.
-type OwnerHead struct {
-	WorkTree gitrepo.Repository
-	Branch   string
-	Commit   string
-}
-
 // A missing copy and one whose HEAD already is its owner's commit are left as they are, with no taken ref write.
 func MoveAgentCopiesToOwnerHeads(ctx context.Context, rules Rules, session *agenthost.Session, takeLock *sync.Mutex,
 	heads []OwnerHead) ([]error, error) {
