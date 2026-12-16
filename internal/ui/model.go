@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"crypto/sha256"
 	"maps"
 	"path"
 	"path/filepath"
@@ -180,15 +181,17 @@ type Model struct {
 	missingWorkTrees []focus.MissingWorkTree
 	askedWorkTrees   map[string]bool
 
-	status            gitrepo.Status
-	stagedLineCounts  diff.LineCounts
-	branchCount       int
-	remoteBranchCount int
-	workTrees         []gitrepo.WorkTree
-	selectedChange    int
-	changesOffset     int
-	diffPath          string
-	fileDiff          diff.FileDiff
+	status                gitrepo.Status
+	stagedLineCounts      diff.LineCounts
+	branchCount           int
+	remoteBranchCount     int
+	workTrees             []gitrepo.WorkTree
+	selectedChange        int
+	changesOffset         int
+	readingOrder          []string
+	readingOrderInputHash [sha256.Size]byte
+	diffPath              string
+	fileDiff              diff.FileDiff
 
 	commits            []gitrepo.Commit
 	graph              []graphRow
@@ -377,6 +380,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m = m.withStashes(msg.stashes, msg.loadedAt)
 		next, reload := m.withStatus(msg.status)
 		return next, tea.Batch(reload, m.loadSelectedStashDiff())
+	case readingOrderMsg:
+		if msg.dir != m.repository.Dir {
+			return m, nil
+		}
+		firstOrder := m.readingOrder == nil
+		m.readingOrder = msg.paths
+		m.readingOrderInputHash = msg.inputHash
+		m = m.withFilesInReadingOrder()
+		if firstOrder {
+			return m.selectFile(0)
+		}
+		return m.withListScrolled(), nil
 	case diffMsg:
 		if msg.dir != m.repository.Dir || len(m.status.Files) == 0 || msg.path != m.status.Files[m.selectedChange].Path ||
 			msg.contextLines != m.contextLines() {
@@ -588,15 +603,58 @@ func (m Model) reloadLog() tea.Cmd {
 }
 
 func (m Model) withStatus(status gitrepo.Status) (tea.Model, tea.Cmd) {
+	selectedPath := m.selectedChangePath()
 	m.status = status
 	m.selectedChange = min(m.selectedChange, max(len(m.status.Files)-1, 0))
+	m = m.withFilesInReadingOrder().withChangeSelected(selectedPath)
+	loadOrder := readingOrderRequest{repository: m.repository, files: m.status.Files,
+		lastInputHash: m.readingOrderInputHash, lastOrder: m.readingOrder}.load
 	if !status.HasCommits {
 		m.commits = []gitrepo.Commit{}
 		m.graph = []graphRow{}
 		m.selectedCommitFile = commitRow
-		return m.withLayout(), m.loadSelectedDiff()
+		return m.withLayout(), tea.Batch(m.loadSelectedDiff(), loadOrder)
 	}
-	return m.withLayout(), tea.Batch(m.loadSelectedDiff(), m.reloadLog())
+	return m.withLayout(), tea.Batch(m.loadSelectedDiff(), loadOrder, m.reloadLog())
+}
+
+// withFilesInReadingOrder puts a file the order has not seen yet after the ordered ones.
+func (m Model) withFilesInReadingOrder() Model {
+	selectedPath := m.selectedChangePath()
+	rank := map[string]int{}
+	for index, path := range m.readingOrder {
+		rank[path] = index
+	}
+	ordered := []gitrepo.FileStatus{}
+	unordered := []gitrepo.FileStatus{}
+	for _, file := range m.status.Files {
+		if _, ranked := rank[file.Path]; ranked {
+			ordered = append(ordered, file)
+		} else {
+			unordered = append(unordered, file)
+		}
+	}
+	slices.SortStableFunc(ordered, func(left gitrepo.FileStatus, right gitrepo.FileStatus) int {
+		return rank[left.Path] - rank[right.Path]
+	})
+	m.status.Files = slices.Concat(ordered, unordered)
+	return m.withChangeSelected(selectedPath)
+}
+
+// withChangeSelected leaves the cursor where it is when no file is at path.
+func (m Model) withChangeSelected(path string) Model {
+	index := slices.IndexFunc(m.status.Files, func(file gitrepo.FileStatus) bool { return file.Path == path })
+	if index >= 0 {
+		m.selectedChange = index
+	}
+	return m
+}
+
+func (m Model) selectedChangePath() string {
+	if len(m.status.Files) == 0 {
+		return ""
+	}
+	return m.status.Files[m.selectedChange].Path
 }
 
 func (m Model) updateBrowsing(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {

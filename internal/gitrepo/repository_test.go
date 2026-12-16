@@ -152,6 +152,25 @@ func countsTheStagedLinesOnAnUnbornBranch(t *testing.T) {
 	require.Equal(t, want, counts)
 }
 
+func TestWorkTreeDiffShowsStagedAndUnstagedFilesButNoUntrackedOne(t *testing.T) {
+	clone := repositoryWithHistory(t, []string{"1\n2\n3"})
+	writeFile(t, filepath.Join(clone, "staged.txt"), "s\n")
+	runSteps(t, clone, [][]string{{"-C", clone, "add", "staged.txt"}})
+	writeFile(t, filepath.Join(clone, "a.txt"), "1\ntwo\n3\n")
+	writeFile(t, filepath.Join(clone, "untracked.txt"), "u\n")
+
+	text, err := Repository{Dir: clone}.WorkTreeDiff(context.Background(), 0)
+
+	require.NoError(t, err)
+	sections, parseErr := diff.ParseFiles(text)
+	require.NoError(t, parseErr)
+	paths := []string{}
+	for _, section := range sections {
+		paths = append(paths, section.Path)
+	}
+	require.Equal(t, []string{"a.txt", "staged.txt"}, paths)
+}
+
 func TestTheLargestContextGitParsesShowsTheWholeFile(t *testing.T) {
 	clone := repositoryWithHistory(t, []string{"1\n2\n3\n4\n5\n6\n7\n8\n9", "1\n2\n3\n4\n5\n6\n7\n8\nnine"})
 	writeFile(t, filepath.Join(clone, "a.txt"), "one\n2\n3\n4\n5\n6\n7\n8\nnine\n")

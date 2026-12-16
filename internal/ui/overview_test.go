@@ -122,14 +122,7 @@ func squashMergedBranchWithAGoneUpstream(t *testing.T) string {
 
 func squashMergedBranchWithALiveUpstream(t *testing.T) string {
 	t.Helper()
-	for name, value := range map[string]string{
-		"GIT_AUTHOR_NAME": "perusal", "GIT_AUTHOR_EMAIL": "perusal@example.com",
-		"GIT_COMMITTER_NAME": "perusal", "GIT_COMMITTER_EMAIL": "perusal@example.com",
-		"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false",
-		"GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": t.TempDir(),
-	} {
-		t.Setenv(name, value)
-	}
+	useTestIdentity(t)
 	parent := t.TempDir()
 	remote := filepath.Join(parent, "remote.git")
 	clone := filepath.Join(parent, "work")
@@ -146,6 +139,18 @@ func squashMergedBranchWithALiveUpstream(t *testing.T) string {
 	gitIn(t, clone, "push", "origin", "main")
 	gitIn(t, clone, "switch", "fix")
 	return clone
+}
+
+func useTestIdentity(t *testing.T) {
+	t.Helper()
+	for name, value := range map[string]string{
+		"GIT_AUTHOR_NAME": "perusal", "GIT_AUTHOR_EMAIL": "perusal@example.com",
+		"GIT_COMMITTER_NAME": "perusal", "GIT_COMMITTER_EMAIL": "perusal@example.com",
+		"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false",
+		"GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": t.TempDir(),
+	} {
+		t.Setenv(name, value)
+	}
 }
 
 func commitParser(t *testing.T, clone string, message string) {

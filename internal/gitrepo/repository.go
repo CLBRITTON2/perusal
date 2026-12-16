@@ -182,6 +182,21 @@ func (r Repository) FileDiff(ctx context.Context, file FileStatus, contextLines 
 	return string(output), nil
 }
 
+// WorkTreeDiff diffs every tracked file, staged and unstaged changes alike, against HEAD. Untracked files are not in it.
+func (r Repository) WorkTreeDiff(ctx context.Context, contextLines int) (string, error) {
+	base, err := r.headOrEmptyTree(ctx)
+	if err != nil {
+		return "", err
+	}
+	args := slices.Concat([]string{"diff", base}, diffFlags, []string{"--find-renames",
+		"--unified=" + strconv.Itoa(contextLines)})
+	output, err := r.git(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	return string(output), nil
+}
+
 // FilesDiff diffs two files anywhere on disk, inside a repository or not.
 func FilesDiff(ctx context.Context, oldPath string, newPath string) (string, error) {
 	args := slices.Concat([]string{"diff", "--no-index"}, diffFlags, []string{"--", oldPath, newPath})

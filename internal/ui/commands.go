@@ -2,12 +2,20 @@ package ui
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/CLBRITTON2/perusal/internal/dependency"
 	"github.com/CLBRITTON2/perusal/internal/diff"
 	"github.com/CLBRITTON2/perusal/internal/gitrepo"
 	"github.com/CLBRITTON2/perusal/internal/highlight"
@@ -288,21 +296,44 @@ type commitDiffRequest struct {
 }
 
 func (r commitDiffRequest) load() tea.Msg {
-	text, err := r.repository.CommitDiff(context.Background(), r.hash, r.contextLines)
-	return commitDiffResult(r.repository.Dir, r.hash, r.contextLines, text, err)
+	return commitDiffResult(r.repository.Dir, r.hash, r.contextLines, r.diffText)
 }
 
-// commitDiffResult parses and highlights the diff text of the commit or stash at hash.
-func commitDiffResult(dir string, hash string, contextLines int, text string, err error) tea.Msg {
+func (r commitDiffRequest) diffText(contextLines int) (string, error) {
+	return r.repository.CommitDiff(context.Background(), r.hash, contextLines)
+}
+
+// diffText is called again with wholeFileContext, since the order needs the whole of each file.
+func commitDiffResult(dir string, hash string, contextLines int, diffText func(contextLines int) (string, error),
+) tea.Msg {
+	sections, err := parsedDiff(hash, contextLines, diffText)
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
-	sections, err := diff.ParseFiles(text)
+	wholeFileSections := sections
+	if contextLines != wholeFileContext {
+		wholeFileSections, err = parsedDiff(hash, wholeFileContext, diffText)
+		if err != nil {
+			return gitFailureMsg{err: err}
+		}
+	}
+	samePaths := slices.EqualFunc(sections, wholeFileSections, func(left diff.FileSection, right diff.FileSection) bool {
+		return left.Path == right.Path
+	})
+	if !samePaths {
+		return gitFailureMsg{err: fmt.Errorf("diff of commit %s lists other files with the whole file shown", hash)}
+	}
+	files := []dependency.File{}
+	for _, section := range wholeFileSections {
+		files = append(files, dependency.FileFromDiff(section.Path, section.FileDiff))
+	}
+	order, err := dependency.ReadingOrder(files)
 	if err != nil {
-		return gitFailureMsg{err: fmt.Errorf("parse diff of commit %s: %w", hash, err)}
+		return gitFailureMsg{err: fmt.Errorf("order the files of commit %s: %w", hash, err)}
 	}
 	highlighted := []diff.FileSection{}
-	for _, section := range sections {
+	for _, index := range order {
+		section := sections[index]
 		fileDiff, err := highlight.FileDiff(section.Path, section.FileDiff)
 		if err != nil {
 			return gitFailureMsg{err: fmt.Errorf("commit %s: %w", hash, err)}
@@ -310,6 +341,95 @@ func commitDiffResult(dir string, hash string, contextLines int, text string, er
 		highlighted = append(highlighted, diff.FileSection{Path: section.Path, FileDiff: fileDiff})
 	}
 	return commitDiffMsg{dir: dir, hash: hash, contextLines: contextLines, sections: highlighted}
+}
+
+func parsedDiff(hash string, contextLines int, diffText func(contextLines int) (string, error)) (
+	[]diff.FileSection, error) {
+	text, err := diffText(contextLines)
+	if err != nil {
+		return nil, err
+	}
+	sections, err := diff.ParseFiles(text)
+	if err != nil {
+		return nil, fmt.Errorf("parse diff of commit %s: %w", hash, err)
+	}
+	return sections, nil
+}
+
+type readingOrderMsg struct {
+	dir       string
+	paths     []string
+	inputHash [sha256.Size]byte
+}
+
+type readingOrderRequest struct {
+	repository    gitrepo.Repository
+	files         []gitrepo.FileStatus
+	lastInputHash [sha256.Size]byte
+	lastOrder     []string
+}
+
+// load reads the whole of each changed file: tracked ones from one diff against HEAD, untracked ones from disk.
+// git status cannot tell that a modified file changed again, so only the analysis is skipped when nothing did.
+func (r readingOrderRequest) load() tea.Msg {
+	text, err := r.repository.WorkTreeDiff(context.Background(), wholeFileContext)
+	if err != nil {
+		return gitFailureMsg{err: err}
+	}
+	input := sha256.New()
+	fmt.Fprintf(input, "%d\x00%s", len(text), text)
+	sections, err := diff.ParseFiles(text)
+	if err != nil {
+		return gitFailureMsg{err: fmt.Errorf("parse diff of the work tree: %w", err)}
+	}
+	// git splits a rewritten rename into a deletion and an addition, and only the addition holds lines.
+	tracked := map[string]dependency.File{}
+	for _, section := range sections {
+		if section.FileDiff.Change != diff.FileDeleted {
+			tracked[section.Path] = dependency.FileFromDiff(section.Path, section.FileDiff)
+		}
+	}
+	// git status lists untracked files after the rest, and ties in the order keep path order.
+	changedFiles := slices.SortedFunc(slices.Values(r.files), func(left gitrepo.FileStatus, right gitrepo.FileStatus,
+	) int {
+		return strings.Compare(left.Path, right.Path)
+	})
+	files := []dependency.File{}
+	for _, file := range changedFiles {
+		fmt.Fprintf(input, "\x00%s\x00", file.Path)
+		if !file.IsUntracked() {
+			trackedFile, diffed := tracked[file.Path]
+			if !diffed {
+				trackedFile = dependency.EmptyFile(file.Path)
+			}
+			files = append(files, trackedFile)
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(r.repository.Dir, filepath.FromSlash(file.Path)))
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			fmt.Fprint(input, "missing")
+			files = append(files, dependency.EmptyFile(file.Path))
+		case err != nil:
+			return gitFailureMsg{err: fmt.Errorf("read untracked %s to order the changes: %w", file.Path, err)}
+		default:
+			fmt.Fprintf(input, "%d\x00%s", len(content), content)
+			files = append(files, dependency.FileWithEveryLineAdded(file.Path, string(content)))
+		}
+	}
+	inputHash := [sha256.Size]byte(input.Sum(nil))
+	if inputHash == r.lastInputHash {
+		return readingOrderMsg{dir: r.repository.Dir, paths: r.lastOrder, inputHash: inputHash}
+	}
+	order, err := dependency.ReadingOrder(files)
+	if err != nil {
+		return gitFailureMsg{err: fmt.Errorf("order the changed files: %w", err)}
+	}
+	paths := []string{}
+	for _, index := range order {
+		paths = append(paths, changedFiles[index].Path)
+	}
+	return readingOrderMsg{dir: r.repository.Dir, paths: paths, inputHash: inputHash}
 }
 
 type commitRequest struct {

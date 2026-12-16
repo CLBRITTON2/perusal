@@ -6,6 +6,11 @@ release go under `## [Unreleased]`, renamed to the version when it is tagged.
 
 ## [Unreleased]
 
+- The changes pane, an expanded commit and a stash list their files in reading order instead of path order: a Go, C
+  or C# file that defines a name the change adds comes before the files that use it, a C header before the file
+  with its body, and test files last. Files with no such link between them, and files in other languages, keep path
+  order. The changes pane shows path order until the order loads, then starts the cursor on the top file and keeps it
+  on the same file when the order changes.
 - `perusal follow` takes the agent's first commit into a work tree with no commits yet, showing every file as new,
   instead of failing with `Not a valid object name HEAD`.
 - `F` in the overview syncs all: it fetches every repository, then pulls each one with no uncommitted changes that is

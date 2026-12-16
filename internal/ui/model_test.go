@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -2339,4 +2341,139 @@ func selectLogRow(t *testing.T, model Model, index int) (Model, tea.Cmd) {
 	t.Helper()
 	next, cmd := model.selectLogRow(index)
 	return asModel(t, next), cmd
+}
+
+func TestTheReadingOrder(t *testing.T) {
+	t.Run("startsTheCursorOnTheTopFileWhenTheFirstOrderArrives", startsTheCursorOnTheTopFileWhenTheFirstOrderArrives)
+	t.Run("keepsTheCursorOnItsFileWhenALaterOrderArrives", keepsTheCursorOnItsFileWhenALaterOrderArrives)
+	t.Run("putsAFileTheOrderHasNotSeenLast", putsAFileTheOrderHasNotSeenLast)
+	t.Run("keepsTheSelectedFileAcrossAPoll", keepsTheSelectedFileAcrossAPoll)
+	t.Run("ignoresAnOrderLoadedForThePreviousRepository", ignoresAnOrderLoadedForThePreviousRepository)
+}
+
+func startsTheCursorOnTheTopFileWhenTheFirstOrderArrives(t *testing.T) {
+	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
+
+	model = update(t, model, readingOrderMsg{dir: "C:/dev/repo", paths: []string{"b.go", "a.go"}})
+
+	require.Equal(t, 0, model.selectedChange)
+	require.Equal(t, "b.go", model.status.Files[model.selectedChange].Path)
+}
+
+func keepsTheCursorOnItsFileWhenALaterOrderArrives(t *testing.T) {
+	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
+	model = update(t, model, readingOrderMsg{dir: "C:/dev/repo", paths: []string{"b.go", "a.go"}})
+
+	model = update(t, model, readingOrderMsg{dir: "C:/dev/repo", paths: []string{"a.go", "b.go"}})
+
+	require.Equal(t, "b.go", model.status.Files[model.selectedChange].Path)
+}
+
+func putsAFileTheOrderHasNotSeenLast(t *testing.T) {
+	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
+	model = update(t, model, readingOrderMsg{dir: "C:/dev/repo", paths: []string{"b.go", "a.go"}})
+	files := slices.Concat([]gitrepo.FileStatus{{Path: "0.go", IndexStatus: '?', WorktreeStatus: '?'}}, twoFiles())
+
+	model = update(t, model, statusMsg{dir: "C:/dev/repo", status: gitrepo.Status{Files: files}})
+
+	paths := changedPaths(model)
+	require.Equal(t, []string{"b.go", "a.go", "0.go"}, paths)
+}
+
+func keepsTheSelectedFileAcrossAPoll(t *testing.T) {
+	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
+	model = update(t, model, tea.KeyPressMsg{Code: 'j', Text: "j"})
+	files := slices.Concat([]gitrepo.FileStatus{{Path: "0.go", IndexStatus: '?', WorktreeStatus: '?'}}, twoFiles())
+
+	model = update(t, model, statusMsg{dir: "C:/dev/repo", status: gitrepo.Status{Files: files}})
+
+	require.Equal(t, "b.go", model.status.Files[model.selectedChange].Path)
+}
+
+func ignoresAnOrderLoadedForThePreviousRepository(t *testing.T) {
+	model := reviewingRepository(t, gitrepo.Status{Files: twoFiles()})
+
+	model = update(t, model, readingOrderMsg{dir: "C:/dev/old", paths: []string{"b.go", "a.go"}})
+
+	paths := changedPaths(model)
+	require.Equal(t, []string{"a.go", "b.go"}, paths)
+}
+
+func changedPaths(model Model) []string {
+	paths := []string{}
+	for _, file := range model.status.Files {
+		paths = append(paths, file.Path)
+	}
+	return paths
+}
+
+func TestLoadingTheReadingOrderOfTheChanges(t *testing.T) {
+	t.Run("sameInputSendsTheLastOrderWithoutTheAnalysis", sameInputSendsTheLastOrderWithoutTheAnalysis)
+	t.Run("changedUntrackedFileRunsTheAnalysisAgain", changedUntrackedFileRunsTheAnalysisAgain)
+}
+
+func sameInputSendsTheLastOrderWithoutTheAnalysis(t *testing.T) {
+	repository := repositoryWithTrackedDependentChanges(t)
+	first := loadReadingOrder(t, repository, [sha256.Size]byte{}, nil)
+	require.Equal(t, []string{"b.go", "a.go"}, first.paths)
+	// The analysis puts b.go first, so only a skipped analysis sends this order back.
+	lastOrder := []string{"a.go", "b.go"}
+
+	second := loadReadingOrder(t, repository, first.inputHash, lastOrder)
+
+	require.Equal(t, lastOrder, second.paths)
+}
+
+func changedUntrackedFileRunsTheAnalysisAgain(t *testing.T) {
+	repository := repositoryWithCommittedNotes(t)
+	writeFile(t, filepath.Join(repository, "a.go"), "package p\n\nfunc Run() {\n\tHelper()\n}\n")
+	writeFile(t, filepath.Join(repository, "b.go"), "package p\n\nfunc Helper() {\n}\n")
+	first := loadReadingOrder(t, repository, [sha256.Size]byte{}, nil)
+	require.Equal(t, []string{"b.go", "a.go"}, first.paths)
+	writeFile(t, filepath.Join(repository, "a.go"), "package p\n\nfunc Run() {\n}\n")
+
+	second := loadReadingOrder(t, repository, first.inputHash, first.paths)
+
+	require.Equal(t, []string{"a.go", "b.go"}, second.paths)
+}
+
+// In path order, a.go comes before the Helper it calls from b.go.
+func repositoryWithTrackedDependentChanges(t *testing.T) string {
+	t.Helper()
+	repository := repositoryWithCommittedNotes(t)
+	writeFile(t, filepath.Join(repository, "a.go"), "package p\n")
+	writeFile(t, filepath.Join(repository, "b.go"), "package p\n")
+	gitIn(t, repository, "add", "a.go", "b.go")
+	gitIn(t, repository, "commit", "--message", "Add the package")
+	writeFile(t, filepath.Join(repository, "a.go"), "package p\n\nfunc Run() {\n\tHelper()\n}\n")
+	writeFile(t, filepath.Join(repository, "b.go"), "package p\n\nfunc Helper() {\n}\n")
+	return repository
+}
+
+func repositoryWithCommittedNotes(t *testing.T) string {
+	t.Helper()
+	useTestIdentity(t)
+	repository := t.TempDir()
+	gitIn(t, repository, "init", "--initial-branch=main")
+	writeFile(t, filepath.Join(repository, "notes.txt"), "notes\n")
+	gitIn(t, repository, "add", "notes.txt")
+	gitIn(t, repository, "commit", "--message", "Add notes")
+	return repository
+}
+
+func loadReadingOrder(t *testing.T, dir string, lastInputHash [sha256.Size]byte, lastOrder []string) readingOrderMsg {
+	t.Helper()
+	repository := gitrepo.Repository{Dir: dir}
+	status, err := repository.Status(context.Background())
+	require.NoError(t, err)
+	loaded := readingOrderRequest{repository: repository, files: status.Files, lastInputHash: lastInputHash,
+		lastOrder: lastOrder}.load()
+	require.IsType(t, readingOrderMsg{}, loaded)
+	return loaded.(readingOrderMsg)
+}
+
+func writeFile(t *testing.T, path string, content string) {
+	t.Helper()
+	err := os.WriteFile(path, []byte(content), 0o600)
+	require.NoError(t, err)
 }

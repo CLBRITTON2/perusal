@@ -43,8 +43,11 @@ type stashDiffRequest struct {
 }
 
 func (r stashDiffRequest) load() tea.Msg {
-	text, err := r.repository.StashDiff(context.Background(), r.stash, r.contextLines)
-	return commitDiffResult(r.repository.Dir, r.stash.Hash, r.contextLines, text, err)
+	return commitDiffResult(r.repository.Dir, r.stash.Hash, r.contextLines, r.diffText)
+}
+
+func (r stashDiffRequest) diffText(contextLines int) (string, error) {
+	return r.repository.StashDiff(context.Background(), r.stash, contextLines)
 }
 
 // A stash that is gone keeps the selection at its index, so the one below it moves up into place.

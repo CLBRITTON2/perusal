@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -222,6 +223,27 @@ func (perusal *Perusal) WaitForText(t *testing.T, text string) string {
 	return perusal.waitForScreen(t, fmt.Sprintf("%q on the screen", text), func(screen string) bool {
 		return strings.Contains(screen, text)
 	})
+}
+
+func (perusal *Perusal) WaitForListedPaths(t *testing.T, paths []string) string {
+	t.Helper()
+	return perusal.waitForScreen(t, fmt.Sprintf("%q listed in the left column", paths), func(screen string) bool {
+		return slices.Equal(listedPaths(screen, paths), paths)
+	})
+}
+
+// listedPaths reads the first 40 columns, the left column at the width of 160 the tests use, where a row ends in its
+// path.
+func listedPaths(screen string, known []string) []string {
+	listed := []string{}
+	for _, row := range strings.Split(screen, "\n") {
+		leftColumn := strings.Trim(string([]rune(row)[:min(40, len([]rune(row)))]), " │")
+		fields := strings.Fields(leftColumn)
+		if len(fields) > 0 && slices.Contains(known, fields[len(fields)-1]) {
+			listed = append(listed, fields[len(fields)-1])
+		}
+	}
+	return listed
 }
 
 func (perusal *Perusal) WaitForTextGone(t *testing.T, text string) string {
