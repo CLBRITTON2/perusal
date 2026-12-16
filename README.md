@@ -14,7 +14,7 @@ Download a build from [Releases](https://github.com/CLBRITTON2/perusal/releases)
 go install github.com/CLBRITTON2/perusal/cmd/perusal@latest
 ```
 
-It needs `git` on `PATH`, and a [Nerd Font](https://www.nerdfonts.com) shows the glyphs. From a clone, `make`
+It needs `git` 2.41 or newer on `PATH`, and a [Nerd Font](https://www.nerdfonts.com) shows the glyphs. From a clone, `make`
 installs it and `make test` tests it. A pushed `v*` tag publishes a release with that version's section of
 `RELEASENOTES.md` as its notes (`scripts/release.ps1`).
 

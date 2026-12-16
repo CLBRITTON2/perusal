@@ -42,9 +42,25 @@ type repositoryRow struct {
 	commitsBehindDefault int
 	commitsOnNoRemote    int
 	finished             bool
+	lastMerge            mergeCheck
 	outgoing             []gitrepo.Commit
 	incoming             []gitrepo.Commit
 	loadedAt             time.Time
+}
+
+// mergeCheck is what MergedInto answered for HEAD at head and the default branch at defaultCommit, which a later load
+// reuses while both are where they were.
+type mergeCheck struct {
+	head          string
+	defaultCommit string
+	merged        bool
+}
+
+// cloneRefsRead reads the refs of one clone, which every row of that clone shares.
+type cloneRefsRead func() (gitrepo.CloneRefs, error)
+
+func onceCloneRefs(ctx context.Context, repository gitrepo.Repository) cloneRefsRead {
+	return sync.OnceValues(func() (gitrepo.CloneRefs, error) { return repository.CloneRefs(ctx) })
 }
 
 type refusedRow struct {
@@ -95,19 +111,67 @@ type syncFailureMsg struct {
 }
 
 type pullRequest struct {
-	found focus.FoundRepository
+	kept repositoryRow
 }
 
 func (r pullRequest) pull() tea.Msg {
-	dir := r.found.Repository.Dir
-	if err := r.found.Repository.Pull(context.Background()); err != nil {
-		return syncFailureMsg{dir: dir, err: err}
-	}
-	row, err := loadStampedOverviewRow(context.Background(), r.found)
+	ctx := context.Background()
+	repository := r.kept.Repository
+	stamps, err := repository.StateFileStamps()
 	if err != nil {
-		return syncFailureMsg{dir: dir, err: err}
+		return syncFailureMsg{dir: repository.Dir, err: err}
 	}
-	return syncedMsg{row: row, notice: "pulled " + r.found.RelativePath}
+	moved, err := repository.FetchUpstream(ctx)
+	if err != nil {
+		return syncFailureMsg{dir: repository.Dir, err: err}
+	}
+	workTreeStatus, err := repository.Status(ctx)
+	if err != nil {
+		return syncFailureMsg{dir: repository.Dir, err: err}
+	}
+	notice := "pulled " + r.kept.RelativePath
+	if workTreeStatus.Behind == 0 {
+		row, isKept := keptAfterFetch(r.kept, stamps, workTreeStatus, moved)
+		if isKept {
+			return syncedMsg{row: row, notice: notice}
+		}
+	} else if err := repository.FastForwardToUpstream(ctx); err != nil {
+		return syncFailureMsg{dir: repository.Dir, err: err}
+	}
+	row, err := loadStampedOverviewRow(ctx, r.kept.FoundRepository, onceCloneRefs(ctx, repository), r.kept.lastMerge)
+	if err != nil {
+		return syncFailureMsg{dir: repository.Dir, err: err}
+	}
+	return syncedMsg{row: row, notice: notice}
+}
+
+// keptAfterFetch loads an unpublished branch again when any remote branch moved, since it counts commits against all.
+func keptAfterFetch(kept repositoryRow, stamps []gitrepo.FileStamp, status gitrepo.Status,
+	moved []string) (repositoryRow, bool) {
+	if !slices.Equal(stamps, kept.stamps) {
+		return repositoryRow{}, false
+	}
+	unpublished := status.Branch != "" && !status.IsPublished()
+	for _, ref := range moved {
+		switch {
+		case status.Upstream != "" && ref == "refs/remotes/"+status.Upstream,
+			kept.defaultBranch.Ref != "" && ref == "refs/remotes/"+kept.defaultBranch.Ref,
+			ref == "refs/remotes/origin/HEAD",
+			unpublished && strings.HasPrefix(ref, "refs/remotes/"):
+			return repositoryRow{}, false
+		}
+	}
+	return kept.withStatus(status), true
+}
+
+// withStatus keeps the logs and counts, which only a change to the git state files moves.
+func (r repositoryRow) withStatus(status gitrepo.Status) repositoryRow {
+	row := r
+	row.status = status
+	// finished was read only for a clean work tree, which an edit since leaves.
+	row.finished = row.finished && mayBeFinished(status, row.defaultBranch)
+	row.loadedAt = time.Now()
+	return row
 }
 
 type rebaseRequest struct {
@@ -120,7 +184,8 @@ func (r rebaseRequest) rebase() tea.Msg {
 	if err != nil {
 		return syncFailureMsg{dir: dir, err: err}
 	}
-	row, err := loadStampedOverviewRow(context.Background(), r.found)
+	row, err := loadStampedOverviewRow(context.Background(), r.found,
+		onceCloneRefs(context.Background(), r.found.Repository), mergeCheck{})
 	if err != nil {
 		return syncFailureMsg{dir: dir, err: err}
 	}
@@ -128,7 +193,7 @@ func (r rebaseRequest) rebase() tea.Msg {
 }
 
 type syncAllRequest struct {
-	found     []focus.FoundRepository
+	kept      []repositoryRow
 	agentHost AgentHost
 }
 
@@ -143,18 +208,18 @@ type syncedRow struct {
 // carries it.
 func (r syncAllRequest) syncAll() tea.Msg {
 	ctx := context.Background()
-	synced := make([]syncedRow, len(r.found))
+	synced := make([]syncedRow, len(r.kept))
 	indexesByCommonDir := map[string][]int{}
-	for index, repository := range r.found {
-		dir := commonDir(repository.Repository)
+	for index, row := range r.kept {
+		dir := commonDir(row.Repository)
 		indexesByCommonDir[dir] = append(indexesByCommonDir[dir], index)
 	}
 	var group sync.WaitGroup
 	for _, indexes := range indexesByCommonDir {
 		group.Go(func() {
-			clone := []focus.FoundRepository{}
+			clone := []repositoryRow{}
 			for _, index := range indexes {
-				clone = append(clone, r.found[index])
+				clone = append(clone, r.kept[index])
 			}
 			for position, row := range syncClone(ctx, clone) {
 				synced[indexes[position]] = row
@@ -162,7 +227,7 @@ func (r syncAllRequest) syncAll() tea.Msg {
 		})
 	}
 	group.Wait()
-	msg := syncedAllMsg{dirs: dirsOf(r.found), rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0,
+	msg := syncedAllMsg{dirs: dirsOf(foundOf(r.kept)), rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0,
 		failures: []string{}}
 	for _, row := range synced {
 		switch {
@@ -206,26 +271,42 @@ func (r syncAllRequest) syncAll() tea.Msg {
 
 // syncClone fetches each remote the rows of one clone fetch from once, in sequence in the clone's first row, since its
 // work trees share refs/remotes and git refuses a remote ref two fetches update at once ("cannot lock ref"). Then it
-// syncs the rows in parallel, with no further fetch.
-func syncClone(ctx context.Context, clone []focus.FoundRepository) []syncedRow {
+// fast-forwards the rows in parallel, with no further fetch, and loads again those keptAfterFetch cannot keep once
+// every fast-forward is done, so the refs they share are read after all of them.
+func syncClone(ctx context.Context, clone []repositoryRow) []syncedRow {
 	synced := make([]syncedRow, len(clone))
-	remotes := make([]string, len(clone))
-	var group sync.WaitGroup
-	for index, repository := range clone {
-		group.Go(func() {
-			remotes[index], synced[index].err = repository.Repository.FetchRemote(ctx)
-		})
+	refs, err := clone[0].Repository.CloneRefs(ctx)
+	if err != nil {
+		for index := range synced {
+			synced[index].err = err
+		}
+		return synced
 	}
-	group.Wait()
+	remotes := make([]string, len(clone))
+	stamps := make([][]gitrepo.FileStamp, len(clone))
+	for index, row := range clone {
+		stamps[index], synced[index].err = row.Repository.StateFileStamps()
+		if synced[index].err != nil {
+			continue
+		}
+		remotes[index] = "origin"
+		branch, isCheckedOut := refs.CheckedOutAt(row.Repository.Dir)
+		if isCheckedOut && branch.UpstreamRemote != "" {
+			remotes[index] = branch.UpstreamRemote
+		}
+	}
 	fetchErrs := map[string]error{}
+	movedByRemote := map[string][]string{}
 	for index, remote := range remotes {
 		_, fetched := fetchErrs[remote]
 		if synced[index].err != nil || fetched {
 			continue
 		}
-		fetchErrs[remote] = clone[0].Repository.FetchFrom(ctx, remote)
+		movedByRemote[remote], fetchErrs[remote] = clone[0].Repository.FetchFrom(ctx, remote)
 	}
-	for index, repository := range clone {
+	toLoad := make([]bool, len(clone))
+	var group sync.WaitGroup
+	for index, row := range clone {
 		if synced[index].err != nil {
 			continue
 		}
@@ -234,30 +315,53 @@ func syncClone(ctx context.Context, clone []focus.FoundRepository) []syncedRow {
 			continue
 		}
 		group.Go(func() {
-			synced[index] = syncFetchedRow(ctx, repository)
+			synced[index], toLoad[index] = fastForwardFetchedRow(ctx, row, stamps[index], movedByRemote[remotes[index]])
+		})
+	}
+	group.Wait()
+	refsAfterSync := onceCloneRefs(ctx, clone[0].Repository)
+	for index, row := range clone {
+		if !toLoad[index] {
+			continue
+		}
+		group.Go(func() {
+			synced[index].row, synced[index].err = loadStampedOverviewRow(ctx, row.FoundRepository, refsAfterSync,
+				row.lastMerge)
 		})
 	}
 	group.Wait()
 	return synced
 }
 
-func syncFetchedRow(ctx context.Context, repository focus.FoundRepository) syncedRow {
-	workTreeStatus, err := repository.Repository.Status(ctx)
+// fastForwardFetchedRow is true when the row has to load again, after a fast-forward or when keptAfterFetch cannot
+// keep it.
+func fastForwardFetchedRow(ctx context.Context, kept repositoryRow, stamps []gitrepo.FileStamp,
+	moved []string) (syncedRow, bool) {
+	workTreeStatus, err := kept.Repository.Status(ctx)
 	if err != nil {
-		return syncedRow{row: repositoryRow{}, pulled: false, err: err}
+		return syncedRow{row: repositoryRow{}, pulled: false, err: err}, false
 	}
 	pullable := len(workTreeStatus.Files) == 0 && fastForwardable(workTreeStatus)
 	if pullable {
-		if err := repository.Repository.FastForwardToUpstream(ctx); err != nil {
-			return syncedRow{row: repositoryRow{}, pulled: false, err: err}
+		if err := kept.Repository.FastForwardToUpstream(ctx); err != nil {
+			return syncedRow{row: repositoryRow{}, pulled: false, err: err}, false
 		}
+		return syncedRow{row: repositoryRow{}, pulled: true, err: nil}, true
 	}
-	row, err := loadStampedOverviewRow(ctx, repository)
-	return syncedRow{row: row, pulled: pullable && err == nil, err: err}
+	row, isKept := keptAfterFetch(kept, stamps, workTreeStatus, moved)
+	return syncedRow{row: row, pulled: false, err: nil}, !isKept
 }
 
 func fastForwardable(status gitrepo.Status) bool {
 	return status.Upstream != "" && !status.UpstreamGone && status.Ahead == 0 && status.Behind > 0
+}
+
+func foundOf(rows []repositoryRow) []focus.FoundRepository {
+	found := []focus.FoundRepository{}
+	for _, row := range rows {
+		found = append(found, row.FoundRepository)
+	}
+	return found
 }
 
 func dirsOf(found []focus.FoundRepository) []string {
@@ -269,11 +373,13 @@ func dirsOf(found []focus.FoundRepository) []string {
 }
 
 type overviewRowRequest struct {
-	found focus.FoundRepository
+	found     focus.FoundRepository
+	refs      cloneRefsRead
+	lastMerge mergeCheck
 }
 
 func (r overviewRowRequest) load() tea.Msg {
-	row, err := loadStampedOverviewRow(context.Background(), r.found)
+	row, err := loadStampedOverviewRow(context.Background(), r.found, r.refs, r.lastMerge)
 	if err != nil {
 		return overviewRowFailureMsg{dir: r.found.Repository.Dir, err: err}
 	}
@@ -284,6 +390,7 @@ func (r overviewRowRequest) load() tea.Msg {
 // reads only its status, since an uncommitted edit changes none of them, and keeps its logs and counts.
 type overviewRowRefreshRequest struct {
 	kept repositoryRow
+	refs cloneRefsRead
 }
 
 func (r overviewRowRefreshRequest) refresh() tea.Msg {
@@ -293,45 +400,37 @@ func (r overviewRowRefreshRequest) refresh() tea.Msg {
 		return overviewRowFailureMsg{dir: dir, err: err}
 	}
 	if !slices.Equal(stamps, r.kept.stamps) {
-		return overviewRowRequest{found: r.kept.FoundRepository}.load()
+		return overviewRowRequest{found: r.kept.FoundRepository, refs: r.refs, lastMerge: r.kept.lastMerge}.load()
 	}
 	workTreeStatus, err := r.kept.Repository.Status(context.Background())
 	if err != nil {
 		return overviewRowFailureMsg{dir: dir, err: err}
 	}
-	row := r.kept
-	row.status = workTreeStatus
-	// finished was read only for a clean work tree, which an edit since leaves.
-	row.finished = row.finished && mayBeFinished(workTreeStatus, row.defaultBranch)
-	row.loadedAt = time.Now()
-	return overviewRowMsg{row: row}
+	return overviewRowMsg{row: r.kept.withStatus(workTreeStatus)}
 }
 
 type switchRequest struct {
-	found  focus.FoundRepository
+	kept   repositoryRow
 	branch string
 }
 
 func (r switchRequest) switchAndPull() tea.Msg {
-	if err := r.found.Repository.Switch(context.Background(), r.branch); err != nil {
-		return syncFailureMsg{dir: r.found.Repository.Dir, err: err}
+	if err := r.kept.Repository.Switch(context.Background(), r.branch); err != nil {
+		return syncFailureMsg{dir: r.kept.Repository.Dir, err: err}
 	}
-	return pullRequest{found: r.found}.pull()
+	return pullRequest{kept: r.kept}.pull()
 }
 
-// kept are rows an earlier open loaded. Each work tree the finder finds again lists its kept row instead of a pending
-// one.
+// lastFound are the work trees the finder need not open again while their git dir is unchanged. kept are rows an
+// earlier open loaded. Each work tree the finder finds again lists its kept row instead of a pending one.
 type overviewRequest struct {
 	findRepositories RepositoryFinder
+	lastFound        []focus.FoundRepository
 	kept             []repositoryRow
 }
 
 func (r overviewRequest) load() tea.Msg {
-	lastFound := []focus.FoundRepository{}
-	for _, row := range r.kept {
-		lastFound = append(lastFound, row.FoundRepository)
-	}
-	found, err := r.findRepositories(context.Background(), lastFound)
+	found, err := r.findRepositories(context.Background(), r.lastFound)
 	if err != nil {
 		return overviewFailureMsg{err: err}
 	}
@@ -358,7 +457,7 @@ func (r overviewRequest) load() tea.Msg {
 }
 
 func ReadOwnerWorkTree(ctx context.Context, found focus.FoundRepository) (focus.OwnerWorkTree, error) {
-	row, err := loadOverviewRow(ctx, found)
+	row, err := loadOverviewRow(ctx, found, onceCloneRefs(ctx, found.Repository), mergeCheck{})
 	if err != nil {
 		return focus.OwnerWorkTree{}, err
 	}
@@ -410,12 +509,13 @@ func ReadOwnerWorkTree(ctx context.Context, found focus.FoundRepository) (focus.
 
 // loadStampedOverviewRow stamps the git state files before the load, so a change made during it shows on the next
 // open.
-func loadStampedOverviewRow(ctx context.Context, found focus.FoundRepository) (repositoryRow, error) {
+func loadStampedOverviewRow(ctx context.Context, found focus.FoundRepository, refs cloneRefsRead,
+	lastMerge mergeCheck) (repositoryRow, error) {
 	stamps, err := found.Repository.StateFileStamps()
 	if err != nil {
 		return repositoryRow{}, err
 	}
-	row, err := loadOverviewRow(ctx, found)
+	row, err := loadOverviewRow(ctx, found, refs, lastMerge)
 	if err != nil {
 		return repositoryRow{}, err
 	}
@@ -423,22 +523,28 @@ func loadStampedOverviewRow(ctx context.Context, found focus.FoundRepository) (r
 	return row, nil
 }
 
-func loadOverviewRow(ctx context.Context, found focus.FoundRepository) (repositoryRow, error) {
+// loadOverviewRow runs no log whose count the status already says is 0, and reuses lastMerge while HEAD and the default
+// branch have not moved.
+func loadOverviewRow(ctx context.Context, found focus.FoundRepository, refs cloneRefsRead,
+	lastMerge mergeCheck) (repositoryRow, error) {
 	status, err := found.Repository.Status(ctx)
 	if err != nil {
 		return repositoryRow{}, err
 	}
-	defaultBranch, err := found.Repository.DefaultBranch(ctx)
+	cloneRefs, err := refs()
 	if err != nil {
 		return repositoryRow{}, err
 	}
-	row := repositoryRow{FoundRepository: found, status: status, defaultBranch: defaultBranch, loadedAt: time.Now()}
+	defaultBranch := cloneRefs.DefaultBranch
+	row := repositoryRow{FoundRepository: found, status: status, defaultBranch: defaultBranch, lastMerge: lastMerge,
+		loadedAt: time.Now()}
 	if !status.HasCommits {
 		return row, nil
 	}
 	// The commits P sends: those past the upstream, or for an unpublished branch those no remote holds.
+	nothingAhead := status.IsPublished() && status.Ahead == 0
 	switch {
-	case status.Branch == "":
+	case status.Branch == "", nothingAhead:
 		row.outgoing = []gitrepo.Commit{}
 	case status.IsPublished():
 		row.outgoing, err = found.Repository.LogAhead(ctx, status.Upstream, overviewCommitLimit)
@@ -448,7 +554,8 @@ func loadOverviewRow(ctx context.Context, found focus.FoundRepository) (reposito
 	if err != nil {
 		return repositoryRow{}, err
 	}
-	if status.Upstream == "" || status.UpstreamGone {
+	nothingBehind := status.Behind == 0
+	if status.Upstream == "" || status.UpstreamGone || nothingBehind {
 		row.incoming = []gitrepo.Commit{}
 	} else {
 		row.incoming, err = found.Repository.LogBehind(ctx, status.Upstream, overviewCommitLimit)
@@ -457,23 +564,32 @@ func loadOverviewRow(ctx context.Context, found focus.FoundRepository) (reposito
 		return repositoryRow{}, err
 	}
 	if status.Branch != "" && !status.IsPublished() {
-		onNoRemote, err := found.Repository.CommitsOnNoRemote(ctx)
-		if err != nil {
+		// A log under its limit already holds every commit no remote has.
+		if len(row.outgoing) < overviewCommitLimit {
+			row.commitsOnNoRemote = len(row.outgoing)
+		} else if row.commitsOnNoRemote, err = found.Repository.CommitsOnNoRemote(ctx); err != nil {
 			return repositoryRow{}, err
 		}
-		row.commitsOnNoRemote = onNoRemote
 	}
 	if defaultBranch.Ref == "" {
 		return row, nil
 	}
 	if mayBeFinished(status, defaultBranch) {
-		merged, err := found.Repository.MergedInto(ctx, "HEAD", defaultBranch.Ref)
-		if err != nil {
+		check := mergeCheck{head: status.Head, defaultCommit: cloneRefs.DefaultCommit, merged: false}
+		if lastMerge.head == check.head && lastMerge.defaultCommit == check.defaultCommit {
+			check.merged = lastMerge.merged
+		} else if check.merged, err = found.Repository.MergedInto(ctx, "HEAD", defaultBranch.Ref); err != nil {
 			return repositoryRow{}, err
 		}
-		row.finished = merged
+		row.finished = check.merged
+		row.lastMerge = check
 	}
 	if defaultBranch.Ref == status.Upstream {
+		return row, nil
+	}
+	branch, hasBranch := cloneRefs.Branch(status.Branch)
+	if status.Branch != "" && hasBranch {
+		row.commitsBehindDefault = branch.BehindDefault
 		return row, nil
 	}
 	behind, err := found.Repository.CommitsBehind(ctx, defaultBranch.Ref)
@@ -519,7 +635,7 @@ func (m Model) openOverview() (tea.Model, tea.Cmd) {
 	m.overviewQuery.Reset()
 	m.overviewQuery.Blur()
 	m.sortingByWorkOnLastLoad = m.sortingOverviewByWork
-	load := overviewRequest{findRepositories: m.findRepositories, kept: kept}.load
+	load := overviewRequest{findRepositories: m.findRepositories, lastFound: foundOf(kept), kept: kept}.load
 	if len(listed) == 0 {
 		return m, load
 	}
@@ -530,13 +646,22 @@ func (m Model) openOverview() (tea.Model, tea.Cmd) {
 // earlier open loaded refreshes.
 func (m Model) withOverviewLoaded(msg overviewMsg) (tea.Model, tea.Cmd) {
 	m = m.withOverviewListed(msg.rows)
+	refs := map[string]cloneRefsRead{}
+	for _, found := range m.overviewFound() {
+		dir := commonDir(found.Repository)
+		if _, isShared := refs[dir]; !isShared {
+			refs[dir] = onceCloneRefs(context.Background(), found.Repository)
+		}
+	}
 	loads := []tea.Cmd{}
 	for _, row := range m.overviewRows {
 		switch typedRow := row.(type) {
 		case pendingRow:
-			loads = append(loads, overviewRowRequest{found: typedRow.FoundRepository}.load)
+			loads = append(loads, overviewRowRequest{found: typedRow.FoundRepository,
+				refs: refs[commonDir(typedRow.Repository)], lastMerge: mergeCheck{}}.load)
 		case repositoryRow:
-			loads = append(loads, overviewRowRefreshRequest{kept: typedRow}.refresh)
+			loads = append(loads, overviewRowRefreshRequest{kept: typedRow,
+				refs: refs[commonDir(typedRow.Repository)]}.refresh)
 		}
 	}
 	return m, tea.Batch(loads...)
@@ -779,7 +904,8 @@ func (m Model) updateOverview(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, deleteWorkTreeKey):
 		return m.withSelectedRepository(m.deleteWorkTreeRow)
 	case key.Matches(msg, refreshKey):
-		return m, overviewRequest{findRepositories: m.findRepositories, kept: []repositoryRow{}}.load
+		return m, overviewRequest{findRepositories: m.findRepositories, lastFound: m.overviewFound(),
+			kept: []repositoryRow{}}.load
 	}
 	return m, nil
 }
@@ -949,14 +1075,14 @@ func (m Model) pullRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
 	var pull tea.Cmd
 	switch {
 	case row.finished:
-		pull = switchRequest{found: row.FoundRepository, branch: row.defaultBranch.Name}.switchAndPull
+		pull = switchRequest{kept: row, branch: row.defaultBranch.Name}.switchAndPull
 	case row.status.Upstream == "":
 		return m.withFooterError(row.RelativePath + " tracks no upstream, so there is nothing to pull"), nil
 	case row.status.UpstreamGone:
 		return m.withFooterError(row.RelativePath + " tracks " + row.status.Upstream +
 			", which was deleted from the remote, so there is nothing to pull"), nil
 	default:
-		pull = pullRequest{found: row.FoundRepository}.pull
+		pull = pullRequest{kept: row}.pull
 	}
 	return m.withSyncing([]string{row.Repository.Dir}, "pulling..."), pull
 }
@@ -980,7 +1106,7 @@ func (m Model) rebaseRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
 
 // Skips the repositories a pull, sync or rebase is already running in, and refuses those sharing a clone with one.
 func (m Model) syncAll() (tea.Model, tea.Cmd) {
-	found := []focus.FoundRepository{}
+	kept := []repositoryRow{}
 	refusals := []string{}
 	for _, row := range m.overviewRows {
 		foundRow, isRepository := row.(repositoryRow)
@@ -991,15 +1117,15 @@ func (m Model) syncAll() (tea.Model, tea.Cmd) {
 			refusals = append(refusals, sharesCloneRefusal(foundRow, syncingRow))
 			continue
 		}
-		found = append(found, foundRow.FoundRepository)
+		kept = append(kept, foundRow)
 	}
 	if len(refusals) > 0 {
 		m = m.withFooterError(strings.Join(refusals, ", "))
 	}
-	if len(found) == 0 {
+	if len(kept) == 0 {
 		return m, nil
 	}
-	return m.withSyncing(dirsOf(found), "syncing..."), syncAllRequest{found: found, agentHost: m.agentHost}.syncAll
+	return m.withSyncing(dirsOf(foundOf(kept)), "syncing..."), syncAllRequest{kept: kept, agentHost: m.agentHost}.syncAll
 }
 
 func (m Model) withSyncing(dirs []string, text string) Model {
@@ -1019,7 +1145,20 @@ func (m Model) reloadOverview() tea.Cmd {
 	if m.mode != modeOverview {
 		return nil
 	}
-	return overviewRequest{findRepositories: m.findRepositories, kept: []repositoryRow{}}.load
+	return overviewRequest{findRepositories: m.findRepositories, lastFound: m.overviewFound(), kept: []repositoryRow{}}.load
+}
+
+func (m Model) overviewFound() []focus.FoundRepository {
+	found := []focus.FoundRepository{}
+	for _, row := range m.overviewRows {
+		switch typedRow := row.(type) {
+		case pendingRow:
+			found = append(found, typedRow.FoundRepository)
+		case repositoryRow:
+			found = append(found, typedRow.FoundRepository)
+		}
+	}
+	return found
 }
 
 func (m Model) reloadOverviewRow(dir string) tea.Cmd {
@@ -1031,7 +1170,8 @@ func (m Model) reloadOverviewRow(dir string) tea.Cmd {
 	if !isRepository {
 		return nil
 	}
-	return overviewRowRequest{found: row.FoundRepository}.load
+	return overviewRowRequest{found: row.FoundRepository, refs: onceCloneRefs(context.Background(), row.Repository),
+		lastMerge: row.lastMerge}.load
 }
 
 // A clean branch other than the default one, with no upstream left to pull, is finished once it is merged.

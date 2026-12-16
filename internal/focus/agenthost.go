@@ -92,32 +92,37 @@ func RemoveAgentWorkTree(ctx context.Context, rules Rules, session *agenthost.Se
 	return gitrepo.RemoveAgentWorkTree(ctx, session.Run, agentDirs[0], agentWorkTree)
 }
 
-// A missing copy and one whose HEAD already is its owner's commit are left as they are, with no taken ref write.
+// Only a copy a fast-forward moves gets a taken ref write: a missing copy, one whose HEAD already is its owner's commit,
+// and one that is not clean, on its owner's branch and behind are left as they are.
 func MoveAgentCopiesToOwnerHeads(ctx context.Context, rules Rules, session *agenthost.Session, takeLock *sync.Mutex,
 	heads []OwnerHead) ([]error, error) {
 	workTrees := make([]gitrepo.Repository, len(heads))
-	commits := make([]string, len(heads))
 	for index, head := range heads {
 		workTrees[index] = head.WorkTree
-		commits[index] = head.Commit
 	}
 	agentDirs, err := agentCopyDirs(rules, workTrees)
 	if err != nil {
 		return []error{}, err
 	}
-	fetches, err := gitrepo.FetchAgentCopies(ctx, session.Run, agentDirs, commits)
+	targets := make([]gitrepo.AgentCopyTarget, len(heads))
+	for index, head := range heads {
+		targets[index] = gitrepo.AgentCopyTarget{Dir: agentDirs[index], Branch: head.Branch, Commit: head.Commit}
+	}
+	fetches, err := gitrepo.FetchAgentCopies(ctx, session.Run, targets)
 	if err != nil {
 		return []error{}, err
 	}
 	moveErrs := make([]error, len(heads))
-	for index, head := range heads {
-		fetch := fetches[index]
-		leftUnfetched := fetch.Missing || fetch.AtCommit || fetch.Err != nil
-		if leftUnfetched {
-			moveErrs[index] = fetch.Err
-			continue
+	behindIndexes := []int{}
+	for index, fetch := range fetches {
+		moveErrs[index] = fetch.Err
+		if fetch.Behind {
+			behindIndexes = append(behindIndexes, index)
 		}
-		moveErrs[index] = fastForwardAgentCopyToOwnerHead(ctx, session, takeLock, agentDirs[index], head)
+	}
+	fastForwardErrs := fastForwardAgentCopiesToOwnerHeads(ctx, session, takeLock, targets, heads, behindIndexes)
+	for position, index := range behindIndexes {
+		moveErrs[index] = fastForwardErrs[position]
 	}
 	return moveErrs, nil
 }
@@ -125,28 +130,51 @@ func MoveAgentCopiesToOwnerHeads(ctx context.Context, rules Rules, session *agen
 // The taken ref names the commit before the copy moves and gets its old value back when it does not, so the next take
 // sees no new agent commits. takeLock keeps a take that read the copy's old HEAD from taking it back after the ref
 // moves.
-func fastForwardAgentCopyToOwnerHead(ctx context.Context, session *agenthost.Session, takeLock *sync.Mutex,
-	agentDir string, head OwnerHead) error {
+func fastForwardAgentCopiesToOwnerHeads(ctx context.Context, session *agenthost.Session, takeLock *sync.Mutex,
+	targets []gitrepo.AgentCopyTarget, heads []OwnerHead, behindIndexes []int) []error {
+	errs := make([]error, len(behindIndexes))
+	if len(behindIndexes) == 0 {
+		return errs
+	}
 	takeLock.Lock()
 	defer takeLock.Unlock()
-	previousTaken, err := head.WorkTree.TakenCommit(ctx, head.Branch)
-	if err != nil {
-		return err
+	previousTakens := make([]string, len(behindIndexes))
+	writtenPositions := []int{}
+	writtenTargets := []gitrepo.AgentCopyTarget{}
+	for position, index := range behindIndexes {
+		head := heads[index]
+		previousTaken, err := head.WorkTree.TakenCommit(ctx, head.Branch)
+		if err != nil {
+			errs[position] = err
+			continue
+		}
+		if err := head.WorkTree.WriteTakenCommit(ctx, head.Branch, head.Commit); err != nil {
+			errs[position] = err
+			continue
+		}
+		previousTakens[position] = previousTaken
+		writtenPositions = append(writtenPositions, position)
+		writtenTargets = append(writtenTargets, targets[index])
 	}
-	if err := head.WorkTree.WriteTakenCommit(ctx, head.Branch, head.Commit); err != nil {
-		return err
+	fastForwards, fastForwardErr := gitrepo.FastForwardAgentCopies(ctx, session.Run, writtenTargets)
+	for written, position := range writtenPositions {
+		fastForward := gitrepo.AgentCopyFastForward{Merged: false, Err: fastForwardErr}
+		if fastForwardErr == nil {
+			fastForward = fastForwards[written]
+		}
+		if fastForward.Merged {
+			continue
+		}
+		head := heads[behindIndexes[position]]
+		var restoreErr error
+		if previousTakens[position] == "" {
+			restoreErr = head.WorkTree.DeleteTakenCommit(ctx, head.Branch)
+		} else {
+			restoreErr = head.WorkTree.WriteTakenCommit(ctx, head.Branch, previousTakens[position])
+		}
+		errs[position] = errors.Join(fastForward.Err, restoreErr)
 	}
-	merged, mergeErr := gitrepo.FastForwardAgentCopy(ctx, session.Run, agentDir, head.Branch, head.Commit)
-	if merged {
-		return nil
-	}
-	var restoreErr error
-	if previousTaken == "" {
-		restoreErr = head.WorkTree.DeleteTakenCommit(ctx, head.Branch)
-	} else {
-		restoreErr = head.WorkTree.WriteTakenCommit(ctx, head.Branch, previousTaken)
-	}
-	return errors.Join(mergeErr, restoreErr)
+	return errs
 }
 
 // existingOnAgentHost keeps the missing worktrees whose agent copy is still on the agent host, since the focus file
@@ -216,19 +244,26 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 	lastResult := Result{}
 	resolvesEachPoll := false
 	focused := Focus{Repositories: []gitrepo.Repository{}, Refusals: []error{}}
+	lastResolved := Focus{}
 	scan := emptyOwnerScan()
 	var scanErr error
 	scannedAt := time.Time{}
 	paired := scan.paired()
-	// The owner may fix a failed take without the agent's side changing, so each is retried every poll.
-	failedTakes := map[string]string{}
+	failedTakes := map[string]failedTake{}
+	readHeads := map[string]agenthost.Head{}
+	// A save in the agent's copy moves neither its branch nor its commit, so it starts no take. The user may move a
+	// taken ref by hand, so the take is keyed on the HEAD it took, not on that ref.
+	takenHeads := map[string]agenthost.Head{}
 	lastTakeFailure := ""
 	lastOwnerStateFailure := ""
 	cachedOwnerWorkTrees := map[string]stampedOwnerWorkTree{}
 	for {
-		changedDirs, waitErr := session.WaitForChangedDirs(ctx, paired.agentDirs, rules.FocusFile, waitTimeout)
+		changedHeads, waitErr := session.WaitForChangedHeads(ctx, paired.agentDirs, rules.FocusFile, waitTimeout)
 		if ctx.Err() != nil {
 			return
+		}
+		for _, head := range changedHeads {
+			readHeads[head.Dir] = head
 		}
 		focusChanged := false
 		output, err := session.Run(ctx, readScript)
@@ -251,7 +286,8 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 			contentChanged := string(output) != lastContent
 			lastContent = string(output)
 			lastReadFailure = ""
-			resolvedPaths, resolveErr := resolveContent(ctx, rules, lastContent)
+			resolvedPaths, resolveErr := resolveContent(ctx, rules, lastContent, lastResolved)
+			lastResolved = resolvedPaths
 			offeredWorkTrees, offeredErr := existingOnAgentHost(ctx, session.Run, resolvedPaths.MissingWorkTrees)
 			focused = Focus{Repositories: resolvedPaths.Repositories, Refusals: resolvedPaths.Refusals,
 				MissingWorkTrees: offeredWorkTrees}
@@ -274,28 +310,42 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 			if err == nil {
 				scan = nextScan
 				paired = scan.paired()
-				maps.DeleteFunc(failedTakes, func(agentDir string, failure string) bool {
+				maps.DeleteFunc(failedTakes, func(agentDir string, failed failedTake) bool {
+					return !slices.Contains(paired.agentDirs, agentDir)
+				})
+				maps.DeleteFunc(readHeads, func(agentDir string, head agenthost.Head) bool {
+					return !slices.Contains(paired.agentDirs, agentDir)
+				})
+				maps.DeleteFunc(takenHeads, func(agentDir string, head agenthost.Head) bool {
 					return !slices.Contains(paired.agentDirs, agentDir)
 				})
 			}
 		}
 		takenRepositories := []gitrepo.Repository{}
-		takenAgentDirs := []string{}
+		takenAgentHeads := []agenthost.Head{}
 		for index, agentDir := range paired.agentDirs {
-			_, failed := failedTakes[agentDir]
-			if waitErr != nil || failed || slices.Contains(changedDirs, agentDir) {
-				takenRepositories = append(takenRepositories, paired.repositories[index])
-				takenAgentDirs = append(takenAgentDirs, agentDir)
+			head, read := readHeads[agentDir]
+			if !read || head == takenHeads[agentDir] {
+				continue
 			}
+			// Something the take does not read, as a fetch that failed on the network, may change too, so the owner
+			// scan retries every failed take.
+			failed, hasFailed := failedTakes[agentDir]
+			if hasFailed && !scanDue && failed.stamps.isCurrent(paired.repositories[index], head) {
+				continue
+			}
+			takenRepositories = append(takenRepositories, paired.repositories[index])
+			takenAgentHeads = append(takenAgentHeads, head)
 		}
 		takeLock.Lock()
-		takeErrs, movedWorkTree := takeAgentCommits(ctx, rules, session, takenRepositories, takenAgentDirs)
+		takeErrs, movedWorkTree := takeAgentCommits(ctx, rules, takenRepositories, takenAgentHeads)
 		takeLock.Unlock()
-		for index, agentDir := range takenAgentDirs {
+		for index, head := range takenAgentHeads {
 			if takeErrs[index] == nil {
-				delete(failedTakes, agentDir)
+				delete(failedTakes, head.Dir)
+				takenHeads[head.Dir] = head
 			} else {
-				failedTakes[agentDir] = takeErrs[index].Error()
+				failedTakes[head.Dir] = newFailedTake(takenRepositories[index], head, takeErrs[index])
 			}
 		}
 		failures := slices.Clone(paired.refusals)
@@ -306,10 +356,8 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 			failures = append(failures, scanErr.Error())
 		}
 		for _, agentDir := range paired.agentDirs {
-			failure, failed := failedTakes[agentDir]
-			// A failed read of the agent's HEADs fails every take with the same error, shown once.
-			if failed && !slices.Contains(failures, failure) {
-				failures = append(failures, failure)
+			if failed, hasFailed := failedTakes[agentDir]; hasFailed {
+				failures = append(failures, failed.failure)
 			}
 		}
 		takeFailure := strings.Join(failures, ", ")
@@ -354,24 +402,68 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 	}
 }
 
-// takeAgentCommits brings the agent's new commits in each of repositories into the owner's, leaving the agent's copies
-// at agentDirs as they are, and returns each one's error, and whether any work tree moved.
-func takeAgentCommits(ctx context.Context, rules Rules, session *agenthost.Session, repositories []gitrepo.Repository,
-	agentDirs []string) ([]error, bool) {
-	takeErrs := make([]error, len(repositories))
-	heads, err := gitrepo.ReadAgentHeads(ctx, session.Run, agentDirs)
-	if err != nil {
-		for index := range takeErrs {
-			takeErrs[index] = err
-		}
-		return takeErrs, false
+// failedTake is a take's failure and what the take read, so it is retried only once one of those changes.
+type failedTake struct {
+	failure string
+	stamps  takeStamps
+}
+
+// When the stamps cannot be read, the empty stamps it keeps never match, and the error joins the failure.
+func newFailedTake(repository gitrepo.Repository, head agenthost.Head, takeErr error) failedTake {
+	changedPaths := []string{}
+	var typedTakeErr *gitrepo.TakeError
+	if errors.As(takeErr, &typedTakeErr) {
+		changedPaths = typedTakeErr.ChangedPaths
 	}
+	stamps, err := readTakeStamps(repository, head, changedPaths)
+	if err != nil {
+		return failedTake{failure: takeErr.Error() + ", " + err.Error(), stamps: takeStamps{}}
+	}
+	return failedTake{failure: takeErr.Error(), stamps: stamps}
+}
+
+// takeStamps is what a take reads: the agent's HEAD, the owner's git state files, which hold the commit the last
+// take on that branch took, and the files the take's move changes in the owner's work tree.
+type takeStamps struct {
+	head         agenthost.Head
+	stateStamps  []gitrepo.FileStamp
+	changedPaths []string
+	pathStamps   []gitrepo.FileStamp
+}
+
+func readTakeStamps(repository gitrepo.Repository, head agenthost.Head, changedPaths []string) (takeStamps, error) {
+	stateStamps, err := repository.StateFileStamps()
+	if err != nil {
+		return takeStamps{}, err
+	}
+	pathStamps, err := gitrepo.FileStamps(changedPaths)
+	if err != nil {
+		return takeStamps{}, err
+	}
+	return takeStamps{head: head, stateStamps: stateStamps, changedPaths: changedPaths, pathStamps: pathStamps}, nil
+}
+
+// isCurrent reports whether a take of head into repository would read what the failed take read. One whose
+// stamps cannot be read now is not, so its take runs and reports why.
+func (stamps takeStamps) isCurrent(repository gitrepo.Repository, head agenthost.Head) bool {
+	current, err := readTakeStamps(repository, head, stamps.changedPaths)
+	return err == nil && current.head == stamps.head &&
+		slices.Equal(current.stateStamps, stamps.stateStamps) &&
+		slices.Equal(current.pathStamps, stamps.pathStamps)
+}
+
+// takeAgentCommits brings the agent's new commits in each of repositories into the owner's, from the agent's copy
+// whose HEAD is the same index of heads, leaving that copy as it is, and returns each one's error, and whether any work
+// tree moved.
+func takeAgentCommits(ctx context.Context, rules Rules, repositories []gitrepo.Repository,
+	heads []agenthost.Head) ([]error, bool) {
+	takeErrs := make([]error, len(repositories))
 	moved := make([]bool, len(repositories))
 	var group sync.WaitGroup
 	for index, repository := range repositories {
 		group.Go(func() {
-			moved[index], takeErrs[index] = repository.TakeAgentCommits(ctx, rules.AgentHost+":"+agentDirs[index],
-				heads[index])
+			moved[index], takeErrs[index] = repository.TakeAgentCommits(ctx, rules.AgentHost+":"+heads[index].Dir,
+				gitrepo.CheckedAgentHead(heads[index]))
 		})
 	}
 	group.Wait()

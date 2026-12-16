@@ -20,9 +20,8 @@ func TestBranchesListsEachLocalBranchWithItsUpstream(t *testing.T) {
 		{"-C", clone, "switch", "--create", "fix/local"},
 	})
 
-	branches, err := Repository{Dir: clone}.Branches(context.Background())
+	branches, _ := listBranches(t, clone)
 
-	require.NoError(t, err)
 	want := []Branch{
 		{Name: "feature", Tracking: Tracking{Upstream: "origin/feature", UpstreamGone: true}},
 		{Name: "fix/local", Current: true},
@@ -36,9 +35,8 @@ func TestBranchesNamesTheOtherWorkTreeABranchIsCheckedOutIn(t *testing.T) {
 	side := filepath.Join(t.TempDir(), "side")
 	runSteps(t, clone, [][]string{{"-C", clone, "worktree", "add", "-b", "side", side}})
 
-	branches, err := Repository{Dir: clone}.Branches(context.Background())
+	branches, _ := listBranches(t, clone)
 
-	require.NoError(t, err)
 	want := []Branch{
 		{Name: "main", Current: true, Tracking: Tracking{Upstream: "origin/main"}},
 		{Name: "side", OtherWorkTree: filepath.ToSlash(side)},
@@ -49,9 +47,8 @@ func TestBranchesNamesTheOtherWorkTreeABranchIsCheckedOutIn(t *testing.T) {
 func TestRemoteBranchesListsEachRemoteBranchButNotARemoteHEAD(t *testing.T) {
 	clone := cloneWithTwoRemotes(t)
 
-	branches, err := Repository{Dir: clone}.RemoteBranches(context.Background())
+	_, branches := listBranches(t, clone)
 
-	require.NoError(t, err)
 	want := []RemoteBranch{
 		{Ref: "fork/fix/x", Name: "fix/x"},
 		{Ref: "fork/main", Name: "main"},
@@ -68,9 +65,8 @@ func TestRemoteBranchesNamesABranchOfARemoteNamedWithASlash(t *testing.T) {
 		{"-C", clone, "fetch", "team/fork"},
 	})
 
-	branches, err := Repository{Dir: clone}.RemoteBranches(context.Background())
+	_, branches := listBranches(t, clone)
 
-	require.NoError(t, err)
 	want := []RemoteBranch{{Ref: "origin/main", Name: "main"}, {Ref: "team/fork/main", Name: "main"}}
 	require.Equal(t, want, branches)
 }
@@ -82,8 +78,7 @@ func TestSwitchTrackingCreatesTheBranchFromTheNamedRemoteBranch(t *testing.T) {
 	err := repository.SwitchTracking(context.Background(), "fork/fix/x")
 
 	require.NoError(t, err)
-	branches, branchesErr := repository.Branches(context.Background())
-	require.NoError(t, branchesErr)
+	branches, _ := listBranches(t, clone)
 	want := Branch{Name: "fix/x", Current: true, Tracking: Tracking{Upstream: "fork/fix/x"}}
 	require.Contains(t, branches, want)
 }
@@ -109,8 +104,7 @@ func TestCreateBranchStartsAtTheStartPointWithNoUpstream(t *testing.T) {
 	err := repository.CreateBranch(context.Background(), "feature", "origin/main")
 
 	require.NoError(t, err)
-	branches, branchesErr := repository.Branches(context.Background())
-	require.NoError(t, branchesErr)
+	branches, _ := listBranches(t, clone)
 	want := Branch{Name: "feature", Current: true}
 	require.Contains(t, branches, want)
 	head := revParse(t, clone, "HEAD")
@@ -164,9 +158,18 @@ func TestDeleteBranchDeletesABranchWithChangesTheDefaultBranchLacks(t *testing.T
 	err := repository.DeleteBranch(context.Background(), "feature")
 
 	require.NoError(t, err)
-	branches, branchesErr := repository.Branches(context.Background())
-	require.NoError(t, branchesErr)
+	branches, _ := listBranches(t, clone)
 	isFeature := func(branch Branch) bool { return branch.Name == "feature" }
 	featureListed := slices.ContainsFunc(branches, isFeature)
 	require.False(t, featureListed)
+}
+
+func listBranches(t *testing.T, dir string) ([]Branch, []RemoteBranch) {
+	t.Helper()
+	repository := Repository{Dir: dir}
+	remotes, remotesErr := repository.Remotes(context.Background())
+	require.NoError(t, remotesErr)
+	branches, remoteBranches, err := repository.BranchesAndRemoteBranches(context.Background(), remotes)
+	require.NoError(t, err)
+	return branches, remoteBranches
 }

@@ -272,6 +272,66 @@ func TestMissingWorkTree(t *testing.T) {
 	t.Run("resolveReportsAnAgentHostsWorkTreeTheOwnerLacksOnce", resolveReportsAnAgentHostsWorkTreeTheOwnerLacksOnce)
 	t.Run("resolveRefusesTheSamePathWithoutAnAgentHost", resolveRefusesTheSamePathWithoutAnAgentHost)
 	t.Run("resolveAgainIsUnchangedWhileTheOwnerLacksTheWorkTree", resolveAgainIsUnchangedWhileTheOwnerLacksTheWorkTree)
+	t.Run("resolveAgainReusesTheCloneOpenedForAnUnchangedGitDir", resolveAgainReusesTheCloneOpenedForAnUnchangedGitDir)
+	t.Run("resolveAgainOpensTheCloneWhenItsGitDirChanged", resolveAgainOpensTheCloneWhenItsGitDirChanged)
+	t.Run("resolveAgainOpensTheCloneWhenItsLastDirectoryIsGone", resolveAgainOpensTheCloneWhenItsLastDirectoryIsGone)
+}
+
+// Open names the top level with forward slashes, so only the last resolved clone carries the backslash spelling.
+func resolveAgainReusesTheCloneOpenedForAnUnchangedGitDir(t *testing.T) {
+	devDir := t.TempDir()
+	lines := claudeXFocusLines(t, devDir)
+	rules := guestRules(t, devDir, focusFileHolding(t, strings.Join(lines, "\n")))
+	rules.AgentHost = "agent-vm"
+	content := strings.Join(lines, "\n")
+	first, err := resolveContent(context.Background(), rules, content, Focus{})
+	require.NoError(t, err)
+	cachedCloneDir := filepath.FromSlash(first.MissingWorkTrees[0].Clone.Dir)
+	first.MissingWorkTrees[0].Clone.Dir = cachedCloneDir
+
+	second, err := resolveContent(context.Background(), rules, content, first)
+
+	require.NoError(t, err)
+	secondCloneDir := second.MissingWorkTrees[0].Clone.Dir
+	require.Equal(t, cachedCloneDir, secondCloneDir)
+}
+
+// A linked work tree moved with git worktree move keeps its git dir, so only the gone directory tells it moved.
+func resolveAgainOpensTheCloneWhenItsLastDirectoryIsGone(t *testing.T) {
+	devDir := t.TempDir()
+	lines := claudeXFocusLines(t, devDir)
+	rules := guestRules(t, devDir, focusFileHolding(t, strings.Join(lines, "\n")))
+	rules.AgentHost = "agent-vm"
+	content := strings.Join(lines, "\n")
+	first, err := resolveContent(context.Background(), rules, content, Focus{})
+	require.NoError(t, err)
+	openedCloneDir := first.MissingWorkTrees[0].Clone.Dir
+	first.MissingWorkTrees[0].Clone.Dir = filepath.Join(devDir, "moved-away")
+
+	second, err := resolveContent(context.Background(), rules, content, first)
+
+	require.NoError(t, err)
+	secondCloneDir := second.MissingWorkTrees[0].Clone.Dir
+	require.Equal(t, openedCloneDir, secondCloneDir)
+}
+
+func resolveAgainOpensTheCloneWhenItsGitDirChanged(t *testing.T) {
+	devDir := t.TempDir()
+	lines := claudeXFocusLines(t, devDir)
+	rules := guestRules(t, devDir, focusFileHolding(t, strings.Join(lines, "\n")))
+	rules.AgentHost = "agent-vm"
+	content := strings.Join(lines, "\n")
+	first, err := resolveContent(context.Background(), rules, content, Focus{})
+	require.NoError(t, err)
+	openedCloneDir := first.MissingWorkTrees[0].Clone.Dir
+	first.MissingWorkTrees[0].Clone.Dir = filepath.FromSlash(openedCloneDir)
+	first.MissingWorkTrees[0].Clone.GitDir = filepath.Join(devDir, "moved.git")
+
+	second, err := resolveContent(context.Background(), rules, content, first)
+
+	require.NoError(t, err)
+	secondCloneDir := second.MissingWorkTrees[0].Clone.Dir
+	require.Equal(t, openedCloneDir, secondCloneDir)
 }
 
 func resolveAgainIsUnchangedWhileTheOwnerLacksTheWorkTree(t *testing.T) {
@@ -419,8 +479,8 @@ func TestFindRepositoriesReusesTheRepositoryFoundForAnUnchangedGitDir(t *testing
 	rules := guestRules(t, devDir, "")
 	lastFound, err := FindRepositories(context.Background(), rules, []FoundRepository{})
 	require.NoError(t, err)
-	// Open would find the side work tree's real top level, so only the last found repository carries this one.
-	cachedSideDir := filepath.Join(devDir, "cached-side")
+	// Open names the top level with forward slashes, so only the last found repository carries this spelling.
+	cachedSideDir := filepath.FromSlash(lastFound.Repositories[1].Repository.Dir)
 	lastFound.Repositories[1].Repository.Dir = cachedSideDir
 
 	got, err := FindRepositories(context.Background(), rules, lastFound.Repositories)

@@ -119,24 +119,29 @@ func resolve(ctx context.Context, rules Rules) (Focus, error) {
 	if err != nil {
 		return Focus{}, err
 	}
-	return resolveContent(ctx, rules, content)
+	return resolveContent(ctx, rules, content, Focus{})
 }
 
-// resolveContent fails only when content is malformed or none of its paths passes the checks.
-func resolveContent(ctx context.Context, rules Rules, content string) (Focus, error) {
+// resolveContent fails only when content is malformed or none of its paths passes the checks. A repository in
+// lastResolved whose checked git dir is unchanged is not opened again, since each open starts git.
+func resolveContent(ctx context.Context, rules Rules, content string, lastResolved Focus) (Focus, error) {
 	agentPaths, err := parseFocusFile(content)
 	if err != nil {
 		return Focus{}, fmt.Errorf("parse focus file %s: %w", rules.FocusFile, err)
+	}
+	lastOpened := slices.Clone(lastResolved.Repositories)
+	for _, missing := range lastResolved.MissingWorkTrees {
+		lastOpened = append(lastOpened, missing.Clone)
 	}
 	repositories := []gitrepo.Repository{}
 	refusals := []error{}
 	missingWorkTrees := []MissingWorkTree{}
 	for _, agentPath := range agentPaths {
-		repository, err := resolvePath(ctx, rules, agentPath)
+		repository, err := resolvePath(ctx, rules, agentPath, lastOpened)
 		switch {
 		// Only an agent host keeps its own copies, so only there can the owner lack one.
 		case errors.Is(err, ErrNotWorkTree) && rules.AgentHost != "":
-			missing, isMissing, missingErr := missingWorkTree(ctx, rules, agentPath)
+			missing, isMissing, missingErr := missingWorkTree(ctx, rules, agentPath, lastOpened)
 			switch {
 			case missingErr != nil:
 				refusals = append(refusals, missingErr)
@@ -160,7 +165,8 @@ func resolveContent(ctx context.Context, rules Rules, content string) (Focus, er
 // missingWorkTree is the agent's worktree that agentPath is in, when agentPath is under the worktrees folder of
 // rules.AgentDir at <repository path>\<folder> and the owner has a clone at <repository path>. It is false for any
 // other path.
-func missingWorkTree(ctx context.Context, rules Rules, agentPath string) (MissingWorkTree, bool, error) {
+func missingWorkTree(ctx context.Context, rules Rules, agentPath string,
+	lastOpened []gitrepo.Repository) (MissingWorkTree, bool, error) {
 	ownerPath, err := mapPath(agentPath, rules.AgentDir, rules.OwnerDir)
 	if err != nil {
 		return MissingWorkTree{}, false, err
@@ -183,7 +189,7 @@ func missingWorkTree(ctx context.Context, rules Rules, agentPath string) (Missin
 		if !isClone {
 			continue
 		}
-		clone, err := openWorkTree(ctx, rules, cloneDir)
+		clone, err := openWorkTree(ctx, rules, cloneDir, lastOpened)
 		if err != nil {
 			return MissingWorkTree{}, false, err
 		}
@@ -198,7 +204,8 @@ func missingWorkTree(ctx context.Context, rules Rules, agentPath string) (Missin
 	return MissingWorkTree{}, false, nil
 }
 
-func resolvePath(ctx context.Context, rules Rules, agentPath string) (gitrepo.Repository, error) {
+func resolvePath(ctx context.Context, rules Rules, agentPath string,
+	lastOpened []gitrepo.Repository) (gitrepo.Repository, error) {
 	ownerPath, err := mapPath(agentPath, rules.AgentDir, rules.OwnerDir)
 	if err != nil {
 		return gitrepo.Repository{}, err
@@ -207,16 +214,16 @@ func resolvePath(ctx context.Context, rules Rules, agentPath string) (gitrepo.Re
 	if err != nil {
 		return gitrepo.Repository{}, err
 	}
-	return openWorkTree(ctx, rules, workTree)
+	return openWorkTree(ctx, rules, workTree, lastOpened)
 }
 
 // FindRepositories lists every work tree under the owner directory, checked as resolve checks a focused one. It does
 // not look inside a work tree, so a nested one is not listed. A work tree in lastFound whose checked git dir is
 // unchanged is not opened again, since each open starts git.
 func FindRepositories(ctx context.Context, rules Rules, lastFound []FoundRepository) (Found, error) {
-	lastOpened := map[string]gitrepo.Repository{}
+	lastOpened := []gitrepo.Repository{}
 	for _, repository := range lastFound {
-		lastOpened[repository.RelativePath] = repository.Repository
+		lastOpened = append(lastOpened, repository.Repository)
 	}
 	type uncheckedWorkTree struct {
 		relativePath string
@@ -260,17 +267,7 @@ func FindRepositories(ctx context.Context, rules Rules, lastFound []FoundReposit
 	var group sync.WaitGroup
 	for index, workTree := range workTrees {
 		group.Go(func() {
-			gitDir, err := checkedGitDir(rules, workTree.dir)
-			if err != nil {
-				errs[index] = err
-				return
-			}
-			repository, isOpened := lastOpened[workTree.relativePath]
-			if isOpened && repository.GitDir == gitDir {
-				opened[index] = repository
-				return
-			}
-			opened[index], errs[index] = gitrepo.Open(ctx, gitrepo.Repository{Dir: workTree.dir, GitDir: gitDir})
+			opened[index], errs[index] = openWorkTree(ctx, rules, workTree.dir, lastOpened)
 		})
 	}
 	group.Wait()
@@ -288,14 +285,33 @@ func FindRepositories(ctx context.Context, rules Rules, lastFound []FoundReposit
 // OpenWorkTree opens dir, a work tree git listed, after the checks a focused one gets. dir may be outside the owner
 // directory, since git read it from a .git that passed them.
 func OpenWorkTree(ctx context.Context, rules Rules, dir string) (gitrepo.Repository, error) {
-	return openWorkTree(ctx, rules, filepath.FromSlash(dir))
+	return openWorkTree(ctx, rules, filepath.FromSlash(dir), []gitrepo.Repository{})
 }
 
-// The owner's git runs the config and hooks of a .git, so one the agent could write is refused.
-func openWorkTree(ctx context.Context, rules Rules, workTree string) (gitrepo.Repository, error) {
+// The owner's git runs the config and hooks of a .git, so one the agent could write is refused. The repository in
+// lastOpened at workTree with the same checked git dir is returned without starting git. A moved linked work tree
+// keeps its git dir, so the directory is compared too, as a file, since git may spell it another way.
+func openWorkTree(ctx context.Context, rules Rules, workTree string,
+	lastOpened []gitrepo.Repository) (gitrepo.Repository, error) {
 	gitDir, err := checkedGitDir(rules, workTree)
 	if err != nil {
 		return gitrepo.Repository{}, err
+	}
+	for _, repository := range lastOpened {
+		if repository.GitDir != gitDir {
+			continue
+		}
+		same, err := isSameDirectory(repository.Dir, workTree)
+		// A move removed the last opened directory.
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return gitrepo.Repository{}, err
+		}
+		if same {
+			return repository, nil
+		}
 	}
 	return gitrepo.Open(ctx, gitrepo.Repository{Dir: workTree, GitDir: gitDir})
 }

@@ -27,7 +27,7 @@ func TestReadOwnerWorkTree(t *testing.T) {
 
 func aSquashMergedBranchWithAGoneUpstreamNamesTheBranchItIsMergedInto(t *testing.T) {
 	clone := squashMergedBranchWithAGoneUpstream(t)
-	workRepository := foundAt("work", clone)
+	workRepository := openedFoundAt(t, "work", clone)
 
 	workTree, err := ReadOwnerWorkTree(context.Background(), workRepository)
 
@@ -40,7 +40,7 @@ func aSquashMergedBranchWithAGoneUpstreamNamesTheBranchItIsMergedInto(t *testing
 
 func aSquashMergedBranchWithALiveUpstreamNamesTheBranchItIsMergedInto(t *testing.T) {
 	clone := squashMergedBranchWithALiveUpstream(t)
-	workRepository := foundAt("work", clone)
+	workRepository := openedFoundAt(t, "work", clone)
 
 	workTree, err := ReadOwnerWorkTree(context.Background(), workRepository)
 
@@ -52,7 +52,7 @@ func aSquashMergedBranchWithALiveUpstreamNamesTheBranchItIsMergedInto(t *testing
 func aFreshBranchAtOriginsMainIsNotMerged(t *testing.T) {
 	clone := squashMergedBranchWithALiveUpstream(t)
 	gitIn(t, clone, "switch", "--create", "fresh", "origin/main")
-	workRepository := foundAt("work", clone)
+	workRepository := openedFoundAt(t, "work", clone)
 
 	workTree, err := ReadOwnerWorkTree(context.Background(), workRepository)
 
@@ -68,7 +68,7 @@ func aBranchWithAChangeOriginsMainLacksIsNotMerged(t *testing.T) {
 	require.NoError(t, err)
 	gitIn(t, clone, "add", "lexer.go")
 	gitIn(t, clone, "commit", "--message", "Add the lexer")
-	workRepository := foundAt("work", clone)
+	workRepository := openedFoundAt(t, "work", clone)
 
 	workTree, err := ReadOwnerWorkTree(context.Background(), workRepository)
 
@@ -84,7 +84,7 @@ func listsTheFirstFiftyChangedFilesAndCountsThemAll(t *testing.T) {
 		err := os.WriteFile(path, []byte("new\n"), 0o600)
 		require.NoError(t, err)
 	}
-	workRepository := foundAt("work", clone)
+	workRepository := openedFoundAt(t, "work", clone)
 
 	workTree, err := ReadOwnerWorkTree(context.Background(), workRepository)
 
@@ -98,18 +98,156 @@ func listsTheFirstFiftyChangedFilesAndCountsThemAll(t *testing.T) {
 // The squash-merged branch loads as finished, which p would leave for main, uncommitted edit and all.
 func TestARefreshedRowWithAnEditSinceItsLoadIsNotFinished(t *testing.T) {
 	clone := squashMergedBranchWithAGoneUpstream(t)
-	workRepository := focus.FoundRepository{RelativePath: "work",
-		Repository: gitrepo.Repository{Dir: clone, GitDir: filepath.Join(clone, ".git")}}
-	kept, err := loadStampedOverviewRow(context.Background(), workRepository)
+	workRepository := openedFoundAt(t, "work", clone)
+	kept, err := loadStampedOverviewRow(context.Background(), workRepository, cloneRefsOf(workRepository),
+		mergeCheck{})
 	require.NoError(t, err)
 	require.True(t, kept.finished)
 	err = os.WriteFile(filepath.Join(clone, "lexer.go"), []byte("package parser\n"), 0o600)
 	require.NoError(t, err)
 
-	refreshed := overviewRowRefreshRequest{kept: kept}.refresh()
+	refreshed := overviewRowRefreshRequest{kept: kept, refs: cloneRefsOf(workRepository)}.refresh()
 
 	require.IsType(t, overviewRowMsg{}, refreshed)
 	require.False(t, refreshed.(overviewRowMsg).row.finished)
+}
+
+func TestLoadOverviewRow(t *testing.T) {
+	t.Run("reusesTheLastMergeAnswerWhileHeadAndTheDefaultBranchStay",
+		reusesTheLastMergeAnswerWhileHeadAndTheDefaultBranchStay)
+	t.Run("asksAgainWhetherHeadIsMergedOnceTheDefaultBranchMoved", asksAgainWhetherHeadIsMergedOnceTheDefaultBranchMoved)
+	t.Run("countsTheCommitsOnNoRemoteFromTheirLog", countsTheCommitsOnNoRemoteFromTheirLog)
+	t.Run("countsTheCommitsOnNoRemotePastTheLogLimit", countsTheCommitsOnNoRemotePastTheLogLimit)
+}
+
+// The squash-merged branch is merged, so a load that finds it unfinished took the last answer.
+func reusesTheLastMergeAnswerWhileHeadAndTheDefaultBranchStay(t *testing.T) {
+	clone := squashMergedBranchWithAGoneUpstream(t)
+	workRepository := openedFoundAt(t, "work", clone)
+	head := gitIn(t, clone, "rev-parse", "HEAD")
+	defaultCommit := gitIn(t, clone, "rev-parse", "origin/main")
+	lastMerge := mergeCheck{head: head, defaultCommit: defaultCommit, merged: false}
+
+	row, err := loadOverviewRow(context.Background(), workRepository, cloneRefsOf(workRepository), lastMerge)
+
+	require.NoError(t, err)
+	require.False(t, row.finished)
+}
+
+func asksAgainWhetherHeadIsMergedOnceTheDefaultBranchMoved(t *testing.T) {
+	clone := squashMergedBranchWithAGoneUpstream(t)
+	workRepository := openedFoundAt(t, "work", clone)
+	head := gitIn(t, clone, "rev-parse", "HEAD")
+	olderDefaultCommit := gitIn(t, clone, "rev-parse", "origin/main~1")
+	lastMerge := mergeCheck{head: head, defaultCommit: olderDefaultCommit, merged: false}
+
+	row, err := loadOverviewRow(context.Background(), workRepository, cloneRefsOf(workRepository), lastMerge)
+
+	require.NoError(t, err)
+	require.True(t, row.finished)
+	defaultCommit := gitIn(t, clone, "rev-parse", "origin/main")
+	require.Equal(t, defaultCommit, row.lastMerge.defaultCommit)
+}
+
+func countsTheCommitsOnNoRemoteFromTheirLog(t *testing.T) {
+	clone := squashMergedBranchWithALiveUpstream(t)
+	gitIn(t, clone, "switch", "--create", "local", "--no-track")
+	gitIn(t, clone, "commit", "--allow-empty", "--message", "Local")
+	workRepository := openedFoundAt(t, "work", clone)
+
+	row, err := loadOverviewRow(context.Background(), workRepository, cloneRefsOf(workRepository), mergeCheck{})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, row.commitsOnNoRemote)
+}
+
+func countsTheCommitsOnNoRemotePastTheLogLimit(t *testing.T) {
+	clone := squashMergedBranchWithALiveUpstream(t)
+	gitIn(t, clone, "switch", "--create", "local", "--no-track")
+	for index := range overviewCommitLimit + 1 {
+		gitIn(t, clone, "commit", "--allow-empty", "--message", fmt.Sprintf("Local %d", index))
+	}
+	workRepository := openedFoundAt(t, "work", clone)
+
+	row, err := loadOverviewRow(context.Background(), workRepository, cloneRefsOf(workRepository), mergeCheck{})
+
+	require.NoError(t, err)
+	require.Len(t, row.outgoing, overviewCommitLimit)
+	require.Equal(t, overviewCommitLimit+1, row.commitsOnNoRemote)
+}
+
+func TestKeptAfterFetch(t *testing.T) {
+	t.Run("keepsARowWhenTheFetchMovedNothingItShows", keepsARowWhenTheFetchMovedNothingItShows)
+	t.Run("loadsARowAgainWhenItsGitStateFilesChanged", loadsARowAgainWhenItsGitStateFilesChanged)
+	t.Run("loadsARowAgainWhenTheFetchMovedItsUpstream", loadsARowAgainWhenTheFetchMovedItsUpstream)
+	t.Run("loadsARowAgainWhenTheFetchMovedTheDefaultBranch", loadsARowAgainWhenTheFetchMovedTheDefaultBranch)
+	t.Run("loadsAnUnpublishedBranchAgainWhenTheFetchMovedAnyRemoteBranch",
+		loadsAnUnpublishedBranchAgainWhenTheFetchMovedAnyRemoteBranch)
+}
+
+func keepsARowWhenTheFetchMovedNothingItShows(t *testing.T) {
+	kept := publishedFeatureRow()
+	status := gitrepo.Status{Branch: "feature", Tracking: gitrepo.Tracking{Upstream: "origin/feature"},
+		HasCommits: true, Files: []gitrepo.FileStatus{{Path: "edit.txt"}}}
+
+	row, isKept := keptAfterFetch(kept, kept.stamps, status, []string{"refs/remotes/origin/other"})
+
+	require.True(t, isKept)
+	require.Equal(t, status, row.status)
+	require.Equal(t, kept.outgoing, row.outgoing)
+}
+
+func loadsARowAgainWhenItsGitStateFilesChanged(t *testing.T) {
+	kept := publishedFeatureRow()
+	stamps := []gitrepo.FileStamp{{Path: "HEAD", Exists: true, Size: 41, ModifiedAtUnixNano: 2}}
+
+	_, isKept := keptAfterFetch(kept, stamps, kept.status, []string{})
+
+	require.False(t, isKept)
+}
+
+func loadsARowAgainWhenTheFetchMovedItsUpstream(t *testing.T) {
+	kept := publishedFeatureRow()
+
+	_, isKept := keptAfterFetch(kept, kept.stamps, kept.status, []string{"refs/remotes/origin/feature"})
+
+	require.False(t, isKept)
+}
+
+func loadsARowAgainWhenTheFetchMovedTheDefaultBranch(t *testing.T) {
+	kept := publishedFeatureRow()
+
+	_, isKept := keptAfterFetch(kept, kept.stamps, kept.status, []string{"refs/remotes/origin/main"})
+
+	require.False(t, isKept)
+}
+
+func loadsAnUnpublishedBranchAgainWhenTheFetchMovedAnyRemoteBranch(t *testing.T) {
+	kept := publishedFeatureRow()
+	kept.status.Upstream = ""
+
+	_, isKept := keptAfterFetch(kept, kept.stamps, kept.status, []string{"refs/remotes/origin/other"})
+
+	require.False(t, isKept)
+}
+
+func publishedFeatureRow() repositoryRow {
+	return repositoryRow{FoundRepository: foundAt("work", "C:/dev/work"),
+		stamps:        []gitrepo.FileStamp{{Path: "HEAD", Exists: true, Size: 41, ModifiedAtUnixNano: 1}},
+		status:        gitrepo.Status{Branch: "feature", Tracking: gitrepo.Tracking{Upstream: "origin/feature"}},
+		defaultBranch: gitrepo.RemoteBranch{Ref: "origin/main", Name: "main"},
+		outgoing:      []gitrepo.Commit{{Hash: "feature"}}}
+}
+
+func openedFoundAt(t *testing.T, relativePath string, dir string) focus.FoundRepository {
+	t.Helper()
+	repository, err := gitrepo.Open(context.Background(), gitrepo.Repository{Dir: dir})
+	require.NoError(t, err)
+	return focus.FoundRepository{RelativePath: relativePath, Repository: repository}
+}
+
+func cloneRefsOf(found focus.FoundRepository) cloneRefsRead {
+	return onceCloneRefs(context.Background(), found.Repository)
 }
 
 func squashMergedBranchWithAGoneUpstream(t *testing.T) string {

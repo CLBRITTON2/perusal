@@ -20,7 +20,7 @@ func readsBranchHeadersAndEveryEntryKind(t *testing.T) {
 		"u UU N... 100644 100644 100644 100644 1a2b3c4 5d6e7f8 9a0b1c2 conflict.go\x00" +
 		"? dir/new.txt\x00")
 
-	status, err := parseStatus(output)
+	status, err := ParseStatus(output)
 
 	require.NoError(t, err)
 	want := Status{
@@ -41,7 +41,7 @@ func readsBranchHeadersAndEveryEntryKind(t *testing.T) {
 func readsDetachedUnbornHeadWithNoUpstream(t *testing.T) {
 	output := []byte("# branch.oid (initial)\x00# branch.head (detached)\x00")
 
-	status, err := parseStatus(output)
+	status, err := ParseStatus(output)
 
 	require.NoError(t, err)
 	want := Status{Files: []FileStatus{}}
@@ -51,7 +51,7 @@ func readsDetachedUnbornHeadWithNoUpstream(t *testing.T) {
 func rejectsARenameWithNoOriginalPath(t *testing.T) {
 	output := []byte("2 R. N... 100644 100644 100644 1a2b3c4 1a2b3c4 R100 new.go\x00")
 
-	_, err := parseStatus(output)
+	_, err := ParseStatus(output)
 
 	require.Error(t, err)
 }

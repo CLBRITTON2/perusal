@@ -52,11 +52,11 @@ type branchesFetchedMsg struct {
 func (r repositoryRequest) loadBranches() tea.Msg {
 	ctx := context.Background()
 	dir := r.repository.Dir
-	branches, err := r.repository.Branches(ctx)
+	remotes, err := r.repository.Remotes(ctx)
 	if err != nil {
 		return branchesFailureMsg{dir: dir, err: err}
 	}
-	remoteBranches, err := r.repository.RemoteBranches(ctx)
+	branches, remoteBranches, err := r.repository.BranchesAndRemoteBranches(ctx, remotes)
 	if err != nil {
 		return branchesFailureMsg{dir: dir, err: err}
 	}

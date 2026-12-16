@@ -3,7 +3,9 @@
 package e2e_test
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,6 +18,21 @@ func TestCommandLine(t *testing.T) {
 	t.Run("repoFlagReviewsTheNamedRepositoryFromAnotherDirectory",
 		repoFlagReviewsTheNamedRepositoryFromAnotherDirectory)
 	t.Run("versionFlagPrintsTheModuleVersionStampedInTheBuild", versionFlagPrintsTheModuleVersionStampedInTheBuild)
+	t.Run("gitOlderThan241FailsAtStart", gitOlderThan241FailsAtStart)
+}
+
+func gitOlderThan241FailsAtStart(t *testing.T) {
+	executable, err := exec.LookPath("perusal")
+	require.NoError(t, err)
+	oldGitDir := t.TempDir()
+	testutil.WriteFile(t, filepath.Join(oldGitDir, "git.bat"), "@echo git version 2.40.1.windows.1\r\n")
+	t.Setenv("PATH", oldGitDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	output, err := exec.Command(executable, "-version").CombinedOutput()
+
+	require.Error(t, err)
+	shown := strings.TrimSpace(string(output))
+	require.Equal(t, "perusal: needs git 2.41 or newer, found 2.40.1.windows.1", shown)
 }
 
 func repoFlagReviewsTheNamedRepositoryFromAnotherDirectory(t *testing.T) {

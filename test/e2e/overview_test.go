@@ -207,20 +207,37 @@ func startTracedPerusalOnTheOverview(t *testing.T, ownerDir string, traceDir str
 func tracedGitVerbs(t *testing.T, traceDir string, tracedBefore []string, workTrees []string) map[string][]string {
 	t.Helper()
 	verbs := map[string][]string{}
-	for _, file := range traceFiles(t, traceDir) {
-		if slices.Contains(tracedBefore, file) {
-			continue
-		}
-		verb, workTree := tracedGitCommand(t, filepath.Join(traceDir, file))
-		name := filepath.Base(workTree)
+	for _, command := range tracedGitCommands(t, traceDir, tracedBefore) {
+		name := filepath.Base(command.workTree)
 		if slices.Contains(workTrees, name) {
-			verbs[name] = append(verbs[name], verb)
+			verbs[name] = append(verbs[name], command.verb)
 		}
 	}
 	for name := range verbs {
 		slices.Sort(verbs[name])
 	}
 	return verbs
+}
+
+// A git process as its GIT_TRACE2_PERF file names it. workTree is empty for a command that opens no repository, as
+// check-ref-format.
+type tracedCommand struct {
+	verb     string
+	workTree string
+}
+
+// tracedGitCommands reads each trace file in traceDir that is not in tracedBefore.
+func tracedGitCommands(t *testing.T, traceDir string, tracedBefore []string) []tracedCommand {
+	t.Helper()
+	commands := []tracedCommand{}
+	for _, file := range traceFiles(t, traceDir) {
+		if slices.Contains(tracedBefore, file) {
+			continue
+		}
+		verb, workTree := tracedGitCommand(t, filepath.Join(traceDir, file))
+		commands = append(commands, tracedCommand{verb: verb, workTree: workTree})
+	}
+	return commands
 }
 
 func traceFiles(t *testing.T, traceDir string) []string {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -49,21 +50,36 @@ var ErrCannotRewrite = errors.New("cannot rewrite")
 
 var commitHash = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
-// Open resolves r.Dir to the top level of its working tree and keeps r.GitDir.
+// Open resolves r.Dir to the top level of its working tree and keeps r.GitDir, or pins the git directory git finds
+// when r.GitDir is empty.
 func Open(ctx context.Context, r Repository) (Repository, error) {
-	output, err := r.git(ctx, "rev-parse", "--show-toplevel")
+	output, err := r.git(ctx, "rev-parse", "--show-toplevel", "--absolute-git-dir")
 	if err != nil {
 		return Repository{}, fmt.Errorf("open repository %s: %w", r.Dir, err)
 	}
-	return Repository{Dir: strings.TrimSpace(string(output)), GitDir: r.GitDir}, nil
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(lines) != 2 {
+		return Repository{}, fmt.Errorf("open repository %s: git rev-parse printed %q, want the top level and the git "+
+			"directory", r.Dir, output)
+	}
+	gitDir := r.GitDir
+	if gitDir == "" {
+		gitDir = filepath.FromSlash(lines[1])
+	}
+	return Repository{Dir: lines[0], GitDir: gitDir}, nil
 }
 
 func (r Repository) Status(ctx context.Context) (Status, error) {
-	output, err := r.git(ctx, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
+	output, err := r.StatusOutput(ctx)
 	if err != nil {
 		return Status{}, err
 	}
-	return parseStatus(output)
+	return ParseStatus(output)
+}
+
+// StatusOutput is the git status output Status parses, for a caller that compares it with an earlier one.
+func (r Repository) StatusOutput(ctx context.Context) ([]byte, error) {
+	return r.git(ctx, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
 }
 
 // commitGraph needs --topo-order. Fails on an unborn branch.
@@ -158,8 +174,8 @@ func (r Repository) CommitDiff(ctx context.Context, hash string, contextLines in
 	return string(output), nil
 }
 
-// An untracked file's diff always shows the whole file.
-func (r Repository) FileDiff(ctx context.Context, file FileStatus, contextLines int) (string, error) {
+// FileDiff diffs file against base, which DiffBase gives. An untracked file's diff always shows the whole file.
+func (r Repository) FileDiff(ctx context.Context, base string, file FileStatus, contextLines int) (string, error) {
 	if file.IsUntracked() {
 		args := slices.Concat([]string{"diff", "--no-index"}, diffFlags, []string{"--", "/dev/null", file.Path})
 		output, err := r.git(ctx, args...)
@@ -168,10 +184,6 @@ func (r Repository) FileDiff(ctx context.Context, file FileStatus, contextLines 
 			return "", err
 		}
 		return string(output), nil
-	}
-	base, err := r.headOrEmptyTree(ctx)
-	if err != nil {
-		return "", err
 	}
 	args := slices.Concat([]string{"diff", base}, diffFlags, []string{"--find-renames",
 		"--unified=" + strconv.Itoa(contextLines), "--"}, file.pathspec())
@@ -182,12 +194,9 @@ func (r Repository) FileDiff(ctx context.Context, file FileStatus, contextLines 
 	return string(output), nil
 }
 
-// WorkTreeDiff diffs every tracked file, staged and unstaged changes alike, against HEAD. Untracked files are not in it.
-func (r Repository) WorkTreeDiff(ctx context.Context, contextLines int) (string, error) {
-	base, err := r.headOrEmptyTree(ctx)
-	if err != nil {
-		return "", err
-	}
+// WorkTreeDiff diffs every tracked file, staged and unstaged changes alike, against base, which DiffBase gives.
+// Untracked files are not in it.
+func (r Repository) WorkTreeDiff(ctx context.Context, base string, contextLines int) (string, error) {
 	args := slices.Concat([]string{"diff", base}, diffFlags, []string{"--find-renames",
 		"--unified=" + strconv.Itoa(contextLines)})
 	output, err := r.git(ctx, args...)
@@ -251,11 +260,15 @@ func (r Repository) remoteDefaultBranch(ctx context.Context, remote string) (Rem
 	case err != nil:
 		return RemoteBranch{}, err
 	}
-	ref := strings.TrimSpace(string(output))
+	return remoteBranchNamed(r.Dir, remote, strings.TrimSpace(string(output)))
+}
+
+// remoteBranchNamed is the default branch refs/remotes/<remote>/HEAD in dir points to, ref in its short form.
+func remoteBranchNamed(dir string, remote string, ref string) (RemoteBranch, error) {
 	name, isRemotes := strings.CutPrefix(ref, remote+"/")
 	if !isRemotes {
 		return RemoteBranch{}, fmt.Errorf("read %s's default branch in %s: refs/remotes/%s/HEAD points to %s, "+
-			"outside %s, git remote set-head %s --auto resets it", remote, r.Dir, remote, ref, remote, remote)
+			"outside %s, git remote set-head %s --auto resets it", remote, dir, remote, ref, remote, remote)
 	}
 	return RemoteBranch{Ref: ref, Name: name}, nil
 }
@@ -357,29 +370,39 @@ func (r Repository) Fetch(ctx context.Context) error {
 	return r.run(ctx, "fetch", "--prune")
 }
 
-// FetchRemote is the remote Fetch fetches: the current branch's upstream remote, or origin when HEAD is detached or its
-// branch tracks nothing.
-func (r Repository) FetchRemote(ctx context.Context) (string, error) {
-	output, err := r.git(ctx, "for-each-ref", "--format=%(HEAD)%(upstream:remotename)", "refs/heads")
+// FetchFrom fetches remote, drops the remote-tracking branches it no longer has, and returns the refs it moved.
+func (r Repository) FetchFrom(ctx context.Context, remote string) ([]string, error) {
+	output, err := r.git(ctx, "fetch", "--porcelain", "--prune", remote)
 	if err != nil {
-		return "", err
+		return []string{}, err
 	}
-	for line := range strings.Lines(string(output)) {
-		remote, isHead := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "*")
-		if isHead && remote != "" {
-			return remote, nil
+	return movedRefs(r.Dir, string(output))
+}
+
+func (r Repository) FetchUpstream(ctx context.Context) ([]string, error) {
+	output, err := r.git(ctx, "fetch", "--porcelain")
+	if err != nil {
+		return []string{}, err
+	}
+	return movedRefs(r.Dir, string(output))
+}
+
+// movedRefs reads git fetch --porcelain, one "<flag> <old> <new> <ref>" line per ref the fetch created, moved or
+// pruned. The flag of a fast forward is a space, and "=" marks a ref it left as it was.
+func movedRefs(dir string, output string) ([]string, error) {
+	refs := []string{}
+	for line := range strings.Lines(output) {
+		flag, rest, isCut := strings.Cut(line, " ")
+		fields := strings.Fields(rest)
+		if !isCut || len(flag) > 1 || len(fields) != 3 {
+			return []string{}, fmt.Errorf("parse git fetch --porcelain line %q in %s: want a flag, two objects and "+
+				"a ref", line, dir)
+		}
+		if flag != "=" {
+			refs = append(refs, fields[2])
 		}
 	}
-	return "origin", nil
-}
-
-// FetchFrom fetches remote and drops the remote-tracking branches it no longer has.
-func (r Repository) FetchFrom(ctx context.Context, remote string) error {
-	return r.run(ctx, "fetch", "--prune", remote)
-}
-
-func (r Repository) Pull(ctx context.Context) error {
-	return r.run(ctx, "pull", "--ff-only", "--no-rebase")
+	return refs, nil
 }
 
 // FastForwardToUpstream moves the current branch to its upstream as last fetched, and fails unless that is a fast
@@ -728,6 +751,19 @@ func (r Repository) headOrEmptyTree(ctx context.Context) (string, error) {
 	if hasCommits {
 		return "HEAD", nil
 	}
+	return r.emptyTree(ctx)
+}
+
+// DiffBase is what FileDiff and WorkTreeDiff diff against: HEAD, or the empty tree when status was read on an unborn
+// branch. It reads HEAD's existence from status rather than starting git for it.
+func (r Repository) DiffBase(ctx context.Context, status Status) (string, error) {
+	if status.HasCommits {
+		return "HEAD", nil
+	}
+	return r.emptyTree(ctx)
+}
+
+func (r Repository) emptyTree(ctx context.Context) (string, error) {
 	// Hashed rather than hardcoded, since the empty tree's hash differs between SHA-1 and SHA-256 repositories.
 	output, err := r.git(ctx, "hash-object", "-t", "tree", "--stdin")
 	if err != nil {

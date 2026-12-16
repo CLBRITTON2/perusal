@@ -159,7 +159,7 @@ func TestWorkTreeDiffShowsStagedAndUnstagedFilesButNoUntrackedOne(t *testing.T) 
 	writeFile(t, filepath.Join(clone, "a.txt"), "1\ntwo\n3\n")
 	writeFile(t, filepath.Join(clone, "untracked.txt"), "u\n")
 
-	text, err := Repository{Dir: clone}.WorkTreeDiff(context.Background(), 0)
+	text, err := Repository{Dir: clone}.WorkTreeDiff(context.Background(), "HEAD", 0)
 
 	require.NoError(t, err)
 	sections, parseErr := diff.ParseFiles(text)
@@ -178,9 +178,9 @@ func TestTheLargestContextGitParsesShowsTheWholeFile(t *testing.T) {
 	file := FileStatus{Path: "a.txt", IndexStatus: '.', WorktreeStatus: 'M'}
 	hash := revParse(t, clone, "HEAD")
 
-	narrowFileDiff, narrowFileErr := repository.FileDiff(context.Background(), file, 1)
+	narrowFileDiff, narrowFileErr := repository.FileDiff(context.Background(), "HEAD", file, 1)
 	narrowCommitDiff, narrowCommitErr := repository.CommitDiff(context.Background(), hash, 1)
-	wholeFileDiff, wholeFileErr := repository.FileDiff(context.Background(), file, math.MaxInt32)
+	wholeFileDiff, wholeFileErr := repository.FileDiff(context.Background(), "HEAD", file, math.MaxInt32)
 	wholeCommitDiff, wholeCommitErr := repository.CommitDiff(context.Background(), hash, math.MaxInt32)
 
 	require.NoError(t, narrowFileErr)
@@ -435,8 +435,12 @@ func TestOnAnUnbornBranch(t *testing.T) {
 
 func diffsAFileAgainstNothing(t *testing.T) {
 	repository, file := unbornWithStagedFile(t)
+	status, statusErr := repository.Status(context.Background())
+	require.NoError(t, statusErr)
+	base, baseErr := repository.DiffBase(context.Background(), status)
+	require.NoError(t, baseErr)
 
-	text, err := repository.FileDiff(context.Background(), file, 3)
+	text, err := repository.FileDiff(context.Background(), base, file, 3)
 
 	require.NoError(t, err)
 	headers := hunkHeaders(text)
@@ -521,32 +525,143 @@ func changedWorkTree(t *testing.T) string {
 	return clone
 }
 
-func TestPull(t *testing.T) {
-	t.Run("fastForwardsToTheUpstream", fastForwardsToTheUpstream)
-	t.Run("refusesADivergedBranch", refusesADivergedBranch)
+func TestFetchUpstream(t *testing.T) {
+	t.Run("returnsTheUpstreamItMoved", returnsTheUpstreamItMoved)
+	t.Run("returnsNoRefWhenNothingMoved", returnsNoRefWhenNothingMoved)
 }
 
-func fastForwardsToTheUpstream(t *testing.T) {
+func returnsTheUpstreamItMoved(t *testing.T) {
 	clone, otherClone := cloneBehindOther(t)
 
-	err := Repository{Dir: clone}.Pull(context.Background())
+	moved, err := Repository{Dir: clone}.FetchUpstream(context.Background())
 
 	require.NoError(t, err)
-	head := revParse(t, clone, "HEAD")
+	require.Equal(t, []string{"refs/remotes/origin/main"}, moved)
+	fetched := revParse(t, clone, "origin/main")
 	pushed := revParse(t, otherClone, "HEAD")
-	require.Equal(t, pushed, head)
+	require.Equal(t, pushed, fetched)
 }
 
-func refusesADivergedBranch(t *testing.T) {
+func returnsNoRefWhenNothingMoved(t *testing.T) {
+	_, clone := pushedClone(t)
+
+	moved, err := Repository{Dir: clone}.FetchUpstream(context.Background())
+
+	require.NoError(t, err)
+	require.Empty(t, moved)
+}
+
+func TestFetchFromReturnsTheRefsItMovedAndPruned(t *testing.T) {
+	remote, clone := pushedClone(t)
+	otherClone := filepath.Join(t.TempDir(), "other")
+	runSteps(t, clone, [][]string{
+		{"-C", clone, "push", "origin", "main:gone", "main:kept"},
+		{"-C", clone, "fetch"},
+		{"clone", remote, otherClone},
+		{"-C", otherClone, "commit", "--allow-empty", "--message", "Pushed"},
+		{"-C", otherClone, "push"},
+		{"-C", otherClone, "push", "origin", "--delete", "gone"},
+	})
+
+	moved, err := Repository{Dir: clone}.FetchFrom(context.Background(), "origin")
+
+	require.NoError(t, err)
+	slices.Sort(moved)
+	require.Equal(t, []string{"refs/remotes/origin/gone", "refs/remotes/origin/main"}, moved)
+}
+
+func TestCloneRefs(t *testing.T) {
+	t.Run("countsTheCommitsEachBranchLacksFromTheDefaultBranch", countsTheCommitsEachBranchLacksFromTheDefaultBranch)
+	t.Run("namesTheBranchEachWorkTreeHasCheckedOut", namesTheBranchEachWorkTreeHasCheckedOut)
+	t.Run("leavesTheDefaultBranchUnknownWithoutOriginHead", leavesTheDefaultBranchUnknownWithoutOriginHead)
+	t.Run("readsTheDefaultBranchOfAReftableClone", readsTheDefaultBranchOfAReftableClone)
+}
+
+func countsTheCommitsEachBranchLacksFromTheDefaultBranch(t *testing.T) {
+	clone, otherClone := cloneBehindOther(t)
+	runSteps(t, clone, [][]string{
+		{"-C", clone, "branch", "side"},
+		{"-C", clone, "fetch"},
+		{"-C", clone, "remote", "set-head", "origin", "main"},
+	})
+	repository := openedRepository(t, clone)
+
+	refs, err := repository.CloneRefs(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, RemoteBranch{Ref: "origin/main", Name: "main"}, refs.DefaultBranch)
+	pushed := revParse(t, otherClone, "HEAD")
+	require.Equal(t, pushed, refs.DefaultCommit)
+	main, hasMain := refs.Branch("main")
+	require.True(t, hasMain)
+	require.Equal(t, 1, main.BehindDefault)
+	require.Equal(t, "origin", main.UpstreamRemote)
+	side, hasSide := refs.Branch("side")
+	require.True(t, hasSide)
+	require.Equal(t, 1, side.BehindDefault)
+	require.Empty(t, side.UpstreamRemote)
+}
+
+func namesTheBranchEachWorkTreeHasCheckedOut(t *testing.T) {
+	_, clone := pushedClone(t)
+	workTree := filepath.Join(t.TempDir(), "side")
+	runSteps(t, clone, [][]string{{"-C", clone, "worktree", "add", "-b", "side", workTree}})
+	repository := openedRepository(t, clone)
+
+	refs, err := repository.CloneRefs(context.Background())
+
+	require.NoError(t, err)
+	atClone, cloneHasBranch := refs.CheckedOutAt(clone)
+	require.True(t, cloneHasBranch)
+	require.Equal(t, "main", atClone.Name)
+	atWorkTree, workTreeHasBranch := refs.CheckedOutAt(workTree)
+	require.True(t, workTreeHasBranch)
+	require.Equal(t, "side", atWorkTree.Name)
+}
+
+func readsTheDefaultBranchOfAReftableClone(t *testing.T) {
+	remote, clone := pushedClone(t)
+	reftableClone := filepath.Join(t.TempDir(), "reftable")
+	runSteps(t, clone, [][]string{
+		{"clone", "--ref-format=reftable", remote, reftableClone},
+		{"-C", clone, "commit", "--allow-empty", "--message", "Pushed"},
+		{"-C", clone, "push"},
+		{"-C", reftableClone, "fetch"},
+	})
+	repository := openedRepository(t, reftableClone)
+
+	refs, err := repository.CloneRefs(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, RemoteBranch{Ref: "origin/main", Name: "main"}, refs.DefaultBranch)
+	main, hasMain := refs.Branch("main")
+	require.True(t, hasMain)
+	require.Equal(t, 1, main.BehindDefault)
+}
+
+func TestCloneRefsRefusesARepositoryWhoseGitDirIsNotPinned(t *testing.T) {
+	_, clone := pushedClone(t)
+
+	_, err := Repository{Dir: clone}.CloneRefs(context.Background())
+
+	require.ErrorContains(t, err, "its git directory is not pinned")
+}
+
+func leavesTheDefaultBranchUnknownWithoutOriginHead(t *testing.T) {
 	clone, _ := cloneBehindOther(t)
-	runSteps(t, clone, [][]string{{"-C", clone, "commit", "--allow-empty", "--message", "Local"}})
-	before := revParse(t, clone, "HEAD")
+	runSteps(t, clone, [][]string{
+		{"-C", clone, "fetch"},
+		{"-C", clone, "remote", "set-head", "origin", "--delete"},
+	})
+	repository := openedRepository(t, clone)
 
-	err := Repository{Dir: clone}.Pull(context.Background())
+	refs, err := repository.CloneRefs(context.Background())
 
-	require.Error(t, err)
-	after := revParse(t, clone, "HEAD")
-	require.Equal(t, before, after)
+	require.NoError(t, err)
+	require.Equal(t, RemoteBranch{}, refs.DefaultBranch)
+	main, hasMain := refs.Branch("main")
+	require.True(t, hasMain)
+	require.Zero(t, main.BehindDefault)
 }
 
 func TestFastForwardToUpstream(t *testing.T) {
@@ -557,7 +672,8 @@ func TestFastForwardToUpstream(t *testing.T) {
 func movesToTheFetchedUpstream(t *testing.T) {
 	clone, otherClone := cloneBehindOther(t)
 	repository := Repository{Dir: clone}
-	require.NoError(t, repository.FetchFrom(context.Background(), "origin"))
+	_, fetchErr := repository.FetchFrom(context.Background(), "origin")
+	require.NoError(t, fetchErr)
 
 	err := repository.FastForwardToUpstream(context.Background())
 
@@ -577,51 +693,6 @@ func fastForwardRefusesADivergedBranch(t *testing.T) {
 
 	require.Error(t, err)
 	require.Equal(t, before, revParse(t, clone, "HEAD"))
-}
-
-func TestFetchRemote(t *testing.T) {
-	t.Run("isTheBranchsUpstreamRemote", isTheBranchsUpstreamRemote)
-	t.Run("isOriginForABranchTrackingNothing", isOriginForABranchTrackingNothing)
-	t.Run("isOriginForADetachedHead", isOriginForADetachedHead)
-}
-
-func isTheBranchsUpstreamRemote(t *testing.T) {
-	remote, clone := pushedClone(t)
-	runSteps(t, clone, [][]string{
-		{"-C", clone, "remote", "add", "fork", remote},
-		{"-C", clone, "fetch", "fork"},
-		{"-C", clone, "switch", "--create", "topic", "--track", "fork/main"},
-	})
-
-	fetchRemote, err := Repository{Dir: clone}.FetchRemote(context.Background())
-
-	require.NoError(t, err)
-	require.Equal(t, "fork", fetchRemote)
-}
-
-func isOriginForABranchTrackingNothing(t *testing.T) {
-	remote, clone := pushedClone(t)
-	runSteps(t, clone, [][]string{
-		{"-C", clone, "remote", "add", "fork", remote},
-		{"-C", clone, "fetch", "fork"},
-		{"-C", clone, "branch", "--set-upstream-to", "fork/main", "main"},
-		{"-C", clone, "switch", "--create", "local", "--no-track"},
-	})
-
-	fetchRemote, err := Repository{Dir: clone}.FetchRemote(context.Background())
-
-	require.NoError(t, err)
-	require.Equal(t, "origin", fetchRemote)
-}
-
-func isOriginForADetachedHead(t *testing.T) {
-	_, clone := pushedClone(t)
-	runSteps(t, clone, [][]string{{"-C", clone, "switch", "--detach"}})
-
-	fetchRemote, err := Repository{Dir: clone}.FetchRemote(context.Background())
-
-	require.NoError(t, err)
-	require.Equal(t, "origin", fetchRemote)
 }
 
 func TestLogAheadAndBehindListTheCommitsOnEachSide(t *testing.T) {
@@ -690,8 +761,8 @@ func TestFetchPrunesDeletedRemoteBranches(t *testing.T) {
 func TestABranchMergedAndDeletedOnTheRemote(t *testing.T) {
 	t.Run("hasItsUpstreamGone", hasItsUpstreamGone)
 	t.Run("isMergedIntoTheDefaultBranchUntilItChangesAFile", isMergedIntoTheDefaultBranchUntilItChangesAFile)
-	t.Run("switchesToADefaultBranchPullCanFastForward",
-		switchesToADefaultBranchPullCanFastForward)
+	t.Run("switchesToADefaultBranchThatFastForwardsToItsUpstream",
+		switchesToADefaultBranchThatFastForwardsToItsUpstream)
 }
 
 func hasItsUpstreamGone(t *testing.T) {
@@ -719,15 +790,17 @@ func isMergedIntoTheDefaultBranchUntilItChangesAFile(t *testing.T) {
 	require.False(t, mergedAfter)
 }
 
-func switchesToADefaultBranchPullCanFastForward(t *testing.T) {
+func switchesToADefaultBranchThatFastForwardsToItsUpstream(t *testing.T) {
 	clone, otherClone := mergedAndDeletedOnTheRemote(t)
 	repository := Repository{Dir: clone}
 
 	switchErr := repository.Switch(context.Background(), "main")
-	pullErr := repository.Pull(context.Background())
+	_, fetchErr := repository.FetchUpstream(context.Background())
+	fastForwardErr := repository.FastForwardToUpstream(context.Background())
 
 	require.NoError(t, switchErr)
-	require.NoError(t, pullErr)
+	require.NoError(t, fetchErr)
+	require.NoError(t, fastForwardErr)
 	workTreeStatus, statusErr := repository.Status(context.Background())
 	require.NoError(t, statusErr)
 	require.Equal(t, "main", workTreeStatus.Branch)

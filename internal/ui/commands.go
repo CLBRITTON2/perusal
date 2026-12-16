@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -54,6 +56,8 @@ func nextPoll() tea.Cmd {
 
 // The messages below carry dir, the repository they came from, so a result that lands after a switch is dropped.
 
+// statusMsg keeps everything but status from the last poll when gitStateUnchanged, and the selected diff and the
+// reading order stay valid when workTreeUnchanged as well.
 type statusMsg struct {
 	dir               string
 	status            gitrepo.Status
@@ -63,6 +67,18 @@ type statusMsg struct {
 	workTrees         []gitrepo.WorkTree
 	stashes           []gitrepo.Stash
 	loadedAt          time.Time
+	poll              pollState
+	gitStateUnchanged bool
+	workTreeUnchanged bool
+}
+
+// pollState is what a status load saw, which the next one compares with to tell what it may keep.
+type pollState struct {
+	stateStamps    []gitrepo.FileStamp
+	configStamp    gitrepo.FileStamp
+	remotes        []string
+	statusOutput   []byte
+	workTreeStamps []gitrepo.FileStamp
 }
 
 type diffMsg struct {
@@ -116,38 +132,89 @@ type gitFailureMsg struct {
 	err error
 }
 
+// last is the previous status load of the repository under review, empty before the first.
 type repositoryRequest struct {
 	repository gitrepo.Repository
+	last       statusMsg
 }
 
+// loadStatus stamps the git state before reading status, so a change made during the load shows on the next poll.
 func (r repositoryRequest) loadStatus() tea.Msg {
-	status, err := r.repository.Status(context.Background())
+	ctx := context.Background()
+	stateStamps, err := r.repository.StateFileStamps()
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
-	stagedLineCounts, err := r.repository.StagedLineCounts(context.Background())
+	configStamp, err := r.repository.ConfigStamp()
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
-	branches, err := r.repository.Branches(context.Background())
+	statusOutput, err := r.repository.StatusOutput(ctx)
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
-	remoteBranches, err := r.repository.RemoteBranches(context.Background())
+	status, err := gitrepo.ParseStatus(statusOutput)
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
-	workTrees, err := r.repository.WorkTrees(context.Background())
+	workTreeStamps, err := gitrepo.FileStamps(diffedPaths(r.repository.Dir, status))
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
-	stashes, err := r.repository.Stashes(context.Background())
-	if err != nil {
+	poll := pollState{stateStamps: stateStamps, configStamp: configStamp, remotes: r.last.poll.remotes,
+		statusOutput: statusOutput, workTreeStamps: workTreeStamps}
+	if r.last.dir == r.repository.Dir && slices.Equal(stateStamps, r.last.poll.stateStamps) {
+		kept := r.last
+		kept.status = status
+		kept.loadedAt = time.Now()
+		kept.poll = poll
+		kept.gitStateUnchanged = true
+		kept.workTreeUnchanged = bytes.Equal(statusOutput, r.last.poll.statusOutput) &&
+			slices.Equal(workTreeStamps, r.last.poll.workTreeStamps)
+		return kept
+	}
+	if r.last.dir != r.repository.Dir || configStamp != r.last.poll.configStamp {
+		poll.remotes, err = r.repository.Remotes(ctx)
+		if err != nil {
+			return gitFailureMsg{err: err}
+		}
+	}
+	return r.loadGitState(ctx, status, poll)
+}
+
+// loadGitState runs the loads a git state change may affect side by side.
+func (r repositoryRequest) loadGitState(ctx context.Context, status gitrepo.Status, poll pollState) tea.Msg {
+	var stagedLineCounts diff.LineCounts
+	var branches []gitrepo.Branch
+	var remoteBranches []gitrepo.RemoteBranch
+	var workTrees []gitrepo.WorkTree
+	var stashes []gitrepo.Stash
+	errs := make([]error, 4)
+	var group sync.WaitGroup
+	group.Go(func() { stagedLineCounts, errs[0] = r.repository.StagedLineCounts(ctx) })
+	group.Go(func() { branches, remoteBranches, errs[1] = r.repository.BranchesAndRemoteBranches(ctx, poll.remotes) })
+	group.Go(func() { workTrees, errs[2] = r.repository.WorkTrees(ctx) })
+	group.Go(func() { stashes, errs[3] = r.repository.Stashes(ctx) })
+	group.Wait()
+	if err := errors.Join(errs...); err != nil {
 		return gitFailureMsg{err: err}
 	}
 	return statusMsg{dir: r.repository.Dir, status: status, stagedLineCounts: stagedLineCounts,
 		branchCount: len(branches), remoteBranchCount: len(remoteOnlyBranches(branches, remoteBranches)),
-		workTrees: workTrees, stashes: stashes, loadedAt: time.Now()}
+		workTrees: workTrees, stashes: stashes, loadedAt: time.Now(), poll: poll}
+}
+
+// diffedPaths are the files the selected diff and the reading order read: each changed file, the path a rename left,
+// and the top level .gitattributes, which picks diff drivers.
+func diffedPaths(dir string, status gitrepo.Status) []string {
+	paths := []string{filepath.Join(dir, ".gitattributes")}
+	for _, file := range status.Files {
+		paths = append(paths, filepath.Join(dir, filepath.FromSlash(file.Path)))
+		if file.OriginalPath != "" {
+			paths = append(paths, filepath.Join(dir, filepath.FromSlash(file.OriginalPath)))
+		}
+	}
+	return paths
 }
 
 func (r repositoryRequest) stageAll() tea.Msg {
@@ -255,14 +322,20 @@ type fileRequest struct {
 	file       gitrepo.FileStatus
 }
 
+// status is the one file came from, which tells whether HEAD exists.
 type fileDiffRequest struct {
 	repository   gitrepo.Repository
+	status       gitrepo.Status
 	file         gitrepo.FileStatus
 	contextLines int
 }
 
 func (r fileDiffRequest) load() tea.Msg {
-	text, err := r.repository.FileDiff(context.Background(), r.file, r.contextLines)
+	base, err := r.repository.DiffBase(context.Background(), r.status)
+	if err != nil {
+		return gitFailureMsg{err: err}
+	}
+	text, err := r.repository.FileDiff(context.Background(), base, r.file, r.contextLines)
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
@@ -364,7 +437,7 @@ type readingOrderMsg struct {
 
 type readingOrderRequest struct {
 	repository    gitrepo.Repository
-	files         []gitrepo.FileStatus
+	status        gitrepo.Status
 	lastInputHash [sha256.Size]byte
 	lastOrder     []string
 }
@@ -372,7 +445,11 @@ type readingOrderRequest struct {
 // load reads the whole of each changed file: tracked ones from one diff against HEAD, untracked ones from disk.
 // git status cannot tell that a modified file changed again, so only the analysis is skipped when nothing did.
 func (r readingOrderRequest) load() tea.Msg {
-	text, err := r.repository.WorkTreeDiff(context.Background(), wholeFileContext)
+	base, err := r.repository.DiffBase(context.Background(), r.status)
+	if err != nil {
+		return gitFailureMsg{err: err}
+	}
+	text, err := r.repository.WorkTreeDiff(context.Background(), base, wholeFileContext)
 	if err != nil {
 		return gitFailureMsg{err: err}
 	}
@@ -390,7 +467,7 @@ func (r readingOrderRequest) load() tea.Msg {
 		}
 	}
 	// git status lists untracked files after the rest, and ties in the order keep path order.
-	changedFiles := slices.SortedFunc(slices.Values(r.files), func(left gitrepo.FileStatus, right gitrepo.FileStatus,
+	changedFiles := slices.SortedFunc(slices.Values(r.status.Files), func(left gitrepo.FileStatus, right gitrepo.FileStatus,
 	) int {
 		return strings.Compare(left.Path, right.Path)
 	})

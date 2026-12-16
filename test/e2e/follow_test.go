@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,11 +25,15 @@ func TestFollow(t *testing.T) {
 	t.Run("gitDirTheAgentCanWriteIsRefusedWithItsReason", gitDirTheAgentCanWriteIsRefusedWithItsReason)
 	t.Run("agentCommitIsTakenAsUnstagedChanges", agentCommitIsTakenAsUnstagedChanges)
 	t.Run("agentCommitIsTakenIntoAnOwnerCloneWithNoCommits", agentCommitIsTakenIntoAnOwnerCloneWithNoCommits)
+	t.Run("agentSaveStartsNoTake", agentSaveStartsNoTake)
+	t.Run("agentSwitchToANewBranchAtTheSameCommitIsTaken", agentSwitchToANewBranchAtTheSameCommitIsTaken)
+	t.Run("failedTakeRunsAgainOnlyOnceWhatItReadChanges", failedTakeRunsAgainOnlyOnceWhatItReadChanges)
 	t.Run("agentHostErrorShowsUntilTheHostIsReachableAgain", agentHostErrorShowsUntilTheHostIsReachableAgain)
 	t.Run("configWithoutARequiredKeyFailsNamingTheKey", configWithoutARequiredKeyFailsNamingTheKey)
 	t.Run("configWithAnUnknownKeyFailsNamingTheKey", configWithAnUnknownKeyFailsNamingTheKey)
 	t.Run("missingConfigFailsNamingItsPath", missingConfigFailsNamingItsPath)
 	t.Run("confirmCreatesTheAgentsWorkTreeInTheOwnerCopy", confirmCreatesTheAgentsWorkTreeInTheOwnerCopy)
+	t.Run("workTreeTheOwnerLacksOpensNoRepositoryOnAnIdlePoll", workTreeTheOwnerLacksOpensNoRepositoryOnAnIdlePoll)
 	t.Run("syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing", syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing)
 	t.Run("syncAllLeavesAnAgentCopyWithChanges", syncAllLeavesAnAgentCopyWithChanges)
 	t.Run("syncAllLeavesAnAgentCopyOnAnotherBranch", syncAllLeavesAnAgentCopyOnAnotherBranch)
@@ -112,6 +117,95 @@ func agentCommitIsTakenIntoAnOwnerCloneWithNoCommits(t *testing.T) {
 	require.Equal(t, agentCommit, takenCommit)
 }
 
+func agentSaveStartsNoTake(t *testing.T) {
+	traceDir := traceGitProcesses(t)
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 160, 40)
+	perusal.WaitForText(t, "working tree clean")
+	agentCommit := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/main", agentCommit)
+	tracedBefore := traceFiles(t, traceDir)
+	testutil.WriteFile(t, filepath.Join(agentClone, "notes.txt"), "saved\n")
+	// The wait polls every 2 s.
+	time.Sleep(5 * time.Second)
+	takesAfterSave := tracedTakes(t, traceDir, tracedBefore)
+	testutil.CommitNewFile(t, agentClone, "agent.txt")
+	perusal.WaitForText(t, "agent.txt")
+	require.Zero(t, takesAfterSave)
+}
+
+func agentSwitchToANewBranchAtTheSameCommitIsTaken(t *testing.T) {
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 160, 40)
+	perusal.WaitForText(t, "working tree clean")
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		assert.FileExists(collect, config.OwnerStateFile)
+	}, 10*time.Second, 100*time.Millisecond)
+	testutil.GitOutput(t, agentClone, "switch", "--create", "other")
+	agentCommit := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/other", agentCommit)
+}
+
+// The agent's commit changes the file the owner edited, so its take fails until the owner undoes the edit. The owner
+// scan, every 15 s, retries it too. The footer names the temp dirs, so the whole error needs a 400-wide screen.
+func failedTakeRunsAgainOnlyOnceWhatItReadChanges(t *testing.T) {
+	traceDir := traceGitProcesses(t)
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 400, 40)
+	perusal.WaitForText(t, "working tree clean")
+	firstCommit := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/main", firstCommit)
+	testutil.WriteFile(t, filepath.Join(ownerClone, "notes.txt"), "owner edit\n")
+	testutil.WriteFile(t, filepath.Join(agentClone, "notes.txt"), "agent edit\n")
+	testutil.GitOutput(t, agentClone, "commit", "--all", "--message", "Edit notes")
+	perusal.WaitForText(t, "take the agent's commit")
+	tracedAfterFailure := traceFiles(t, traceDir)
+	// The wait polls every 2 s.
+	time.Sleep(6 * time.Second)
+	takesWhileFailing := tracedTakes(t, traceDir, tracedAfterFailure)
+	screenWhileFailing := perusal.WaitForText(t, "take the agent's commit")
+	tracedBeforeCommit := traceFiles(t, traceDir)
+	testutil.CommitNewFile(t, agentClone, "agent.txt")
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		takesAfterCommit := tracedTakes(t, traceDir, tracedBeforeCommit)
+		assert.Positive(collect, takesAfterCommit)
+	}, 10*time.Second, 100*time.Millisecond)
+	screenAfterCommit := perusal.WaitForText(t, "take the agent's commit")
+	lastCommit := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	undoneAt := time.Now()
+	testutil.GitOutput(t, ownerClone, "checkout", "--", "notes.txt")
+	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/main", lastCommit)
+	takenAfterUndo := time.Since(undoneAt)
+	perusal.WaitForTextGone(t, "take the agent's commit")
+	require.LessOrEqual(t, takesWhileFailing, 1)
+	require.Less(t, takenAfterUndo, 5*time.Second)
+	require.Contains(t, screenWhileFailing, "notes.txt")
+	require.Contains(t, screenAfterCommit, "notes.txt")
+}
+
+// Every take of a branch starts with check-ref-format, which nothing else in perusal runs, and which opens no
+// repository, so its trace names no work tree.
+func tracedTakes(t *testing.T, traceDir string, tracedBefore []string) int {
+	t.Helper()
+	takes := 0
+	for _, command := range tracedGitCommands(t, traceDir, tracedBefore) {
+		if command == (tracedCommand{verb: "check-ref-format", workTree: ""}) {
+			takes++
+		}
+	}
+	return takes
+}
+
+func waitForTakenCommit(t *testing.T, ownerClone string, takenRef string, commit string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		takenCommit, err := exec.Command("git", "-C", ownerClone, "rev-parse", "--verify", "--quiet", takenRef).Output()
+		assert.NoError(collect, err)
+		trimmedCommit := strings.TrimSpace(string(takenCommit))
+		assert.Equal(collect, commit, trimmedCommit)
+	}, 10*time.Second, 100*time.Millisecond)
+}
+
 // The footer names the temp dirs, so the whole error needs a 400-wide screen.
 func agentHostErrorShowsUntilTheHostIsReachableAgain(t *testing.T) {
 	unreachableFlag := filepath.Join(t.TempDir(), "unreachable")
@@ -182,6 +276,30 @@ func confirmCreatesTheAgentsWorkTreeInTheOwnerCopy(t *testing.T) {
 	require.Equal(t, "feature", branch)
 }
 
+// On an idle poll, only opening a repository runs rev-parse.
+func workTreeTheOwnerLacksOpensNoRepositoryOnAnIdlePoll(t *testing.T) {
+	traceDir := traceGitProcesses(t)
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
+	agentWorkTree := filepath.Join(config.AgentDir, "worktrees", "project", "feature")
+	testutil.GitOutput(t, agentClone, "worktree", "add", "-b", "feature", agentWorkTree)
+	testutil.WriteFile(t, config.FocusFile, agentWorkTree+"\n")
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 160, 40)
+	perusal.WaitForText(t, "create worktree worktrees/project/feature")
+	agentCommit := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
+	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/main", agentCommit)
+	tracedBefore := traceFiles(t, traceDir)
+	// The wait polls every 2 s.
+	time.Sleep(5 * time.Second)
+
+	revParses := 0
+	for _, command := range tracedGitCommands(t, traceDir, tracedBefore) {
+		if command.verb == "rev-parse" {
+			revParses++
+		}
+	}
+	require.Zero(t, revParses)
+}
+
 func syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing(t *testing.T) {
 	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
 	// As an earlier take leaves it.
@@ -206,14 +324,17 @@ func syncAllMovesTheAgentsCopyAndTheNextTakeTakesNothing(t *testing.T) {
 }
 
 func syncAllLeavesAnAgentCopyWithChanges(t *testing.T) {
+	traceDir := traceGitProcesses(t)
 	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
 	agentHead := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
 	testutil.GitOutput(t, ownerClone, "update-ref", "refs/perusal/taken/heads/main", "HEAD")
 	testutil.WriteFile(t, filepath.Join(agentClone, "scratch.txt"), "scratch\n")
 	pushCommitToTheOrigin(t, ownerClone)
 	perusal := startFollowOnTheOverview(t, config)
+	tracedBefore := traceFiles(t, traceDir)
 	perusal.SendKeys(t, "F")
 	perusal.WaitForText(t, "synced every repository, pulled project")
+	requireNoUpdateRefSince(t, traceDir, tracedBefore)
 	agentHeadAfterSync := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
 	require.Equal(t, agentHead, agentHeadAfterSync)
 	taken := testutil.GitOutput(t, ownerClone, "rev-parse", "refs/perusal/taken/heads/main")
@@ -221,13 +342,18 @@ func syncAllLeavesAnAgentCopyWithChanges(t *testing.T) {
 }
 
 func syncAllLeavesAnAgentCopyOnAnotherBranch(t *testing.T) {
+	traceDir := traceGitProcesses(t)
 	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
 	agentHead := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
 	testutil.GitOutput(t, agentClone, "switch", "--create", "other")
 	pushCommitToTheOrigin(t, ownerClone)
 	perusal := startFollowOnTheOverview(t, config)
+	// The first take writes it.
+	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/other", agentHead)
+	tracedBefore := traceFiles(t, traceDir)
 	perusal.SendKeys(t, "F")
 	perusal.WaitForText(t, "synced every repository, pulled project")
+	requireNoUpdateRefSince(t, traceDir, tracedBefore)
 	agentHeadAfterSync := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
 	require.Equal(t, agentHead, agentHeadAfterSync)
 	takenRefs := testutil.GitOutput(t, ownerClone, "for-each-ref", "refs/perusal/taken/heads/main")
@@ -236,14 +362,20 @@ func syncAllLeavesAnAgentCopyOnAnotherBranch(t *testing.T) {
 
 // A fetch writes FETCH_HEAD.
 func syncAllFetchesNothingInAnAgentCopyAtTheOwnersCommit(t *testing.T) {
-	agentClone, _, config := agentAndOwnerClonesOfOneOrigin(t)
+	traceDir := traceGitProcesses(t)
+	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
 	fetchHead := filepath.Join(agentClone, ".git", "FETCH_HEAD")
 	testutil.GitOutput(t, agentClone, "fetch", "origin")
 	before, err := os.Stat(fetchHead)
 	require.NoError(t, err)
+	agentHead := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
 	perusal := startFollowOnTheOverview(t, config)
+	// The first take writes it.
+	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/main", agentHead)
+	tracedBefore := traceFiles(t, traceDir)
 	perusal.SendKeys(t, "F")
 	perusal.WaitForText(t, "synced every repository")
+	requireNoUpdateRefSince(t, traceDir, tracedBefore)
 	after, err := os.Stat(fetchHead)
 	require.NoError(t, err)
 	require.Equal(t, before.ModTime(), after.ModTime())
@@ -323,6 +455,18 @@ func pushCommitToTheOrigin(t *testing.T, clone string) string {
 	t.Helper()
 	bare := testutil.GitOutput(t, clone, "remote", "get-url", "origin")
 	return testutil.PushCommitFromAnotherClone(t, bare, "remote.txt")
+}
+
+// update-ref is the command that writes, and restores, a taken ref.
+func requireNoUpdateRefSince(t *testing.T, traceDir string, tracedBefore []string) {
+	t.Helper()
+	updateRefs := []tracedCommand{}
+	for _, command := range tracedGitCommands(t, traceDir, tracedBefore) {
+		if command.verb == "update-ref" {
+			updateRefs = append(updateRefs, command)
+		}
+	}
+	require.Empty(t, updateRefs)
 }
 
 // The owner state file is written by the first scan that pairs the clones, so the poll is taking by then.

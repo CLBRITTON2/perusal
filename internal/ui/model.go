@@ -180,6 +180,8 @@ type Model struct {
 	// missingWorkTrees are the ones the focus named. askedWorkTrees holds the AgentDir of each one answered this run.
 	missingWorkTrees []focus.MissingWorkTree
 	askedWorkTrees   map[string]bool
+	// lastStatus is the last status load, which the next poll keeps parts of when the git state did not change.
+	lastStatus statusMsg
 
 	status                gitrepo.Status
 	stagedLineCounts      diff.LineCounts
@@ -373,11 +375,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.dir != m.repository.Dir {
 			return m, nil
 		}
+		m.lastStatus = msg
 		m.stagedLineCounts = msg.stagedLineCounts
 		m.branchCount = msg.branchCount
 		m.remoteBranchCount = msg.remoteBranchCount
 		m.workTrees = msg.workTrees
 		m = m.withStashes(msg.stashes, msg.loadedAt)
+		if msg.gitStateUnchanged {
+			m.logLoadedAt = msg.loadedAt
+			next, reload := m.withUnchangedGitState(msg.status, msg.workTreeUnchanged)
+			return next, tea.Batch(reload, m.loadSelectedStashDiff())
+		}
 		next, reload := m.withStatus(msg.status)
 		return next, tea.Batch(reload, m.loadSelectedStashDiff())
 	case readingOrderMsg:
@@ -594,8 +602,12 @@ func (m Model) withModeClosed(mode screenMode) Model {
 	return m
 }
 
+// reloadStatus loads nothing while no repository is under review, as when a popup succeeds before the focus names one.
 func (m Model) reloadStatus() tea.Cmd {
-	return repositoryRequest{repository: m.repository}.loadStatus
+	if m.repository.Dir == "" {
+		return nil
+	}
+	return repositoryRequest{repository: m.repository, last: m.lastStatus}.loadStatus
 }
 
 func (m Model) reloadLog() tea.Cmd {
@@ -603,11 +615,8 @@ func (m Model) reloadLog() tea.Cmd {
 }
 
 func (m Model) withStatus(status gitrepo.Status) (tea.Model, tea.Cmd) {
-	selectedPath := m.selectedChangePath()
-	m.status = status
-	m.selectedChange = min(m.selectedChange, max(len(m.status.Files)-1, 0))
-	m = m.withFilesInReadingOrder().withChangeSelected(selectedPath)
-	loadOrder := readingOrderRequest{repository: m.repository, files: m.status.Files,
+	m = m.withStatusFiles(status)
+	loadOrder := readingOrderRequest{repository: m.repository, status: m.status,
 		lastInputHash: m.readingOrderInputHash, lastOrder: m.readingOrder}.load
 	if !status.HasCommits {
 		m.commits = []gitrepo.Commit{}
@@ -616,6 +625,25 @@ func (m Model) withStatus(status gitrepo.Status) (tea.Model, tea.Cmd) {
 		return m.withLayout(), tea.Batch(m.loadSelectedDiff(), loadOrder)
 	}
 	return m.withLayout(), tea.Batch(m.loadSelectedDiff(), loadOrder, m.reloadLog())
+}
+
+// withUnchangedGitState keeps the log, which only a git state change moves, and keeps the selected diff and the
+// reading order too when no diffed file changed either.
+func (m Model) withUnchangedGitState(status gitrepo.Status, workTreeUnchanged bool) (tea.Model, tea.Cmd) {
+	m = m.withStatusFiles(status)
+	if workTreeUnchanged {
+		return m.withLayout(), nil
+	}
+	loadOrder := readingOrderRequest{repository: m.repository, status: m.status,
+		lastInputHash: m.readingOrderInputHash, lastOrder: m.readingOrder}.load
+	return m.withLayout(), tea.Batch(m.loadSelectedDiff(), loadOrder)
+}
+
+func (m Model) withStatusFiles(status gitrepo.Status) Model {
+	selectedPath := m.selectedChangePath()
+	m.status = status
+	m.selectedChange = min(m.selectedChange, max(len(m.status.Files)-1, 0))
+	return m.withFilesInReadingOrder().withChangeSelected(selectedPath)
 }
 
 // withFilesInReadingOrder puts a file the order has not seen yet after the ordered ones.
@@ -1312,7 +1340,8 @@ func (m Model) loadSelectedDiff() tea.Cmd {
 	if len(m.status.Files) == 0 {
 		return nil
 	}
-	return fileDiffRequest{repository: m.repository, file: m.status.Files[m.selectedChange], contextLines: m.contextLines()}.load
+	return fileDiffRequest{repository: m.repository, status: m.status, file: m.status.Files[m.selectedChange],
+		contextLines: m.contextLines()}.load
 }
 
 func (m Model) loadSelectedCommitDiff() tea.Cmd {

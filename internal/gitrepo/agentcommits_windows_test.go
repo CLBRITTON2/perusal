@@ -25,6 +25,148 @@ func TestTakeAgentCommits(t *testing.T) {
 	t.Run("takesTheNextCommitFromTheTakenRefAfterATakeIntoNoCommits",
 		takesTheNextCommitFromTheTakenRefAfterATakeIntoNoCommits)
 	t.Run("refusesACommitSharingNoHistoryWithTheOwnersHead", refusesACommitSharingNoHistoryWithTheOwnersHead)
+	t.Run("leavesAPlainIndexAsItIs", leavesAPlainIndexAsItIs)
+	t.Run("leavesASplitIndexAsItIs", leavesASplitIndexAsItIs)
+	t.Run("leavesAnIndexTheFsmonitorWroteAsItIs", leavesAnIndexTheFsmonitorWroteAsItIs)
+	t.Run("takesACommitWhileTheOwnerHasAnUnrelatedConflict", takesACommitWhileTheOwnerHasAnUnrelatedConflict)
+	t.Run("leavesASparseIndexAsItIs", leavesASparseIndexAsItIs)
+	t.Run("refusesARepositoryWhoseGitDirIsNotPinned", refusesARepositoryWhoseGitDirIsNotPinned)
+	t.Run("refusesACommitOverAnEditTheFsmonitorMissed", refusesACommitOverAnEditTheFsmonitorMissed)
+}
+
+func takesACommitWhileTheOwnerHasAnUnrelatedConflict(t *testing.T) {
+	owner, agent := ownerAndAgentCopies(t)
+	base := gitOutputFromInput(t, owner, "b\n", "hash-object", "-w", "--stdin")
+	ours := gitOutputFromInput(t, owner, "ours\n", "hash-object", "-w", "--stdin")
+	theirs := gitOutputFromInput(t, owner, "theirs\n", "hash-object", "-w", "--stdin")
+	gitOutputFromInput(t, owner, "0 "+strings.Repeat("0", 40)+"\tb.txt\n"+
+		"100644 "+base+" 1\tb.txt\n100644 "+ours+" 2\tb.txt\n100644 "+theirs+" 3\tb.txt\n",
+		"update-index", "--index-info")
+	writeFile(t, filepath.Join(agent, "a.txt"), "agent\n")
+	commitAll(t, agent, "Agent")
+
+	changed, err := takeAgentCommits(t, owner, agent)
+
+	require.NoError(t, err)
+	require.True(t, changed)
+	aFile := filepath.Join(owner, "a.txt")
+	assertFileHolds(t, aFile, "agent\n")
+	unmerged := gitOutput(t, owner, "ls-files", "--unmerged")
+	require.NotEmpty(t, unmerged)
+}
+
+func leavesAPlainIndexAsItIs(t *testing.T) {
+	owner, agent := ownerAndAgentCopies(t)
+	writeFile(t, filepath.Join(owner, "b.txt"), "staged\n")
+	runSteps(t, owner, [][]string{{"add", "b.txt"}})
+
+	assertTakeLeavesTheStagedChange(t, owner, agent)
+}
+
+func leavesASplitIndexAsItIs(t *testing.T) {
+	owner, agent := ownerAndAgentCopies(t)
+	writeFile(t, filepath.Join(owner, "b.txt"), "staged\n")
+	runSteps(t, owner, [][]string{{"add", "b.txt"}, {"update-index", "--split-index"}})
+	sharedIndexes, err := filepath.Glob(filepath.Join(owner, ".git", "sharedindex.*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, sharedIndexes)
+
+	assertTakeLeavesTheStagedChange(t, owner, agent)
+
+	sharedIndexesAfter, err := filepath.Glob(filepath.Join(owner, ".git", "sharedindex.*"))
+	require.NoError(t, err)
+	require.Equal(t, sharedIndexes, sharedIndexesAfter)
+}
+
+func refusesARepositoryWhoseGitDirIsNotPinned(t *testing.T) {
+	owner, agent := ownerAndAgentCopies(t)
+	writeFile(t, filepath.Join(agent, "a.txt"), "agent\n")
+	commitAll(t, agent, "Agent")
+	agentHead := readAgentHead(t, agent)
+
+	_, err := Repository{Dir: owner}.TakeAgentCommits(context.Background(), agent, agentHead)
+
+	require.ErrorContains(t, err, "its git directory is not pinned")
+	aFile := filepath.Join(owner, "a.txt")
+	assertFileHolds(t, aFile, "a\n")
+}
+
+// dir/c.txt lies outside the cone, so the owner's index holds dir/ as one sparse directory entry.
+func leavesASparseIndexAsItIs(t *testing.T) {
+	owner, agent := ownerAndAgentCopies(t)
+	writeFile(t, filepath.Join(owner, "b.txt"), "staged\n")
+	err := os.Mkdir(filepath.Join(owner, "dir"), 0o700)
+	require.NoError(t, err)
+	writeFile(t, filepath.Join(owner, "dir", "c.txt"), "c\n")
+	runSteps(t, owner, [][]string{
+		{"add", "dir"},
+		{"commit", "--message", "Add dir"},
+		{"sparse-checkout", "set", "--cone", "--sparse-index"},
+		{"add", "b.txt"},
+	})
+	runSteps(t, agent, [][]string{{"pull"}})
+	sparseEntries := strings.TrimSpace(gitOutput(t, owner, "ls-files", "--sparse", "--", "dir"))
+	require.Equal(t, "dir/", sparseEntries)
+
+	assertTakeLeavesTheStagedChange(t, owner, agent)
+}
+
+// The hook answers that nothing changed, so a take that trusted the index's fsmonitor-valid bit on a.txt would write
+// the agent's a.txt over the owner's edit.
+func refusesACommitOverAnEditTheFsmonitorMissed(t *testing.T) {
+	owner, agent := ownerAndAgentCopies(t)
+	hook := filepath.Join(t.TempDir(), "fsmonitor-hook")
+	writeFile(t, hook, "#!/bin/sh\nprintf 'token\\0'\n")
+	runSteps(t, owner, [][]string{
+		{"config", "core.fsmonitor", filepath.ToSlash(hook)},
+		{"config", "core.fsmonitorHookVersion", "2"},
+		{"update-index", "--fsmonitor"},
+		{"update-index", "--fsmonitor-valid", "a.txt"},
+	})
+	writeFile(t, filepath.Join(owner, "a.txt"), "owner\n")
+	writeFile(t, filepath.Join(agent, "a.txt"), "agent\n")
+	commitAll(t, agent, "Agent")
+
+	changed, err := takeAgentCommits(t, owner, agent)
+
+	require.Error(t, err)
+	require.False(t, changed)
+	aFile := filepath.Join(owner, "a.txt")
+	assertFileHolds(t, aFile, "owner\n")
+}
+
+func leavesAnIndexTheFsmonitorWroteAsItIs(t *testing.T) {
+	owner, agent := ownerAndAgentCopies(t)
+	writeFile(t, filepath.Join(owner, "b.txt"), "staged\n")
+	runSteps(t, owner, [][]string{{"config", "core.fsmonitor", "true"}, {"add", "b.txt"}})
+	t.Cleanup(func() { runSteps(t, owner, [][]string{{"fsmonitor--daemon", "stop"}}) })
+	runSteps(t, owner, [][]string{{"update-index", "--fsmonitor"}})
+
+	assertTakeLeavesTheStagedChange(t, owner, agent)
+}
+
+// assertTakeLeavesTheStagedChange takes an agent commit to a.txt over the owner's staged b.txt.
+func assertTakeLeavesTheStagedChange(t *testing.T, owner string, agent string) {
+	t.Helper()
+	writeFile(t, filepath.Join(agent, "a.txt"), "agent\n")
+	commitAll(t, agent, "Agent")
+	indexPath := filepath.Join(owner, ".git", "index")
+	indexBefore, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+
+	changed, err := takeAgentCommits(t, owner, agent)
+
+	require.NoError(t, err)
+	require.True(t, changed)
+	indexAfter, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+	require.Equal(t, indexBefore, indexAfter)
+	assertChangedFiles(t, owner, []FileStatus{
+		{Path: "a.txt", IndexStatus: ' ', WorktreeStatus: 'M'},
+		{Path: "b.txt", IndexStatus: 'M', WorktreeStatus: ' '},
+	})
+	aFile := filepath.Join(owner, "a.txt")
+	assertFileHolds(t, aFile, "agent\n")
 }
 
 func showsEveryFileAsNewInARepositoryWithNoCommits(t *testing.T) {
@@ -75,9 +217,11 @@ func refusesACommitSharingNoHistoryWithTheOwnersHead(t *testing.T) {
 	owner, _ := ownerAndAgentCopies(t)
 	_, unrelated := ownerWithNoCommitsAndAgent(t)
 
+	ownerDir := openedRepository(t, owner).Dir
+
 	changed, err := takeAgentCommits(t, owner, unrelated)
 
-	require.ErrorContains(t, err, "find where the agent's main branched from "+owner)
+	require.ErrorContains(t, err, "find where the agent's main branched from "+ownerDir)
 	require.False(t, changed)
 	assertChangedFiles(t, owner, []FileStatus{})
 }
@@ -242,6 +386,9 @@ func refusesACommitOverAFileTheOwnerEdited(t *testing.T) {
 	assertFileHolds(t, aFile, "owner\n")
 	bFile := filepath.Join(owner, "b.txt")
 	assertFileHolds(t, bFile, "b\n")
+	var takeErr *TakeError
+	require.ErrorAs(t, err, &takeErr)
+	require.Equal(t, []string{aFile, bFile}, takeErr.ChangedPaths)
 }
 
 func skipsTheFetchWhenTheAgentsHeadIsTaken(t *testing.T) {
@@ -253,7 +400,7 @@ func skipsTheFetchWhenTheAgentsHeadIsTaken(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	agentHead := readAgentHead(t, agent)
 
-	changed, err := Repository{Dir: owner}.TakeAgentCommits(context.Background(), missing, agentHead)
+	changed, err := openedRepository(t, owner).TakeAgentCommits(context.Background(), missing, agentHead)
 
 	require.NoError(t, err)
 	require.False(t, changed)
@@ -278,7 +425,7 @@ func refusesACommitNamingAPathInDotGit(t *testing.T) {
 func takeAgentCommits(t *testing.T, owner string, agent string) (bool, error) {
 	t.Helper()
 	agentHead := readAgentHead(t, agent)
-	return Repository{Dir: owner}.TakeAgentCommits(context.Background(), agent, agentHead)
+	return openedRepository(t, owner).TakeAgentCommits(context.Background(), agent, agentHead)
 }
 
 func readAgentHead(t *testing.T, agent string) AgentHead {
@@ -473,21 +620,25 @@ func refusesACopyWhoseHeadMovedSinceItWasRead(t *testing.T) {
 }
 
 func TestFetchAgentCopies(t *testing.T) {
-	t.Run("fetchesOriginInTheCopy", fetchesOriginInTheCopy)
+	t.Run("fetchesOriginAndReportsTheCopyBehind", fetchesOriginAndReportsTheCopyBehind)
 	t.Run("leavesACopyAtTheCommitUnfetched", leavesACopyAtTheCommitUnfetched)
+	t.Run("leavesALinkedWorkTreeAtTheCommitUnfetched", leavesALinkedWorkTreeAtTheCommitUnfetched)
 	t.Run("reportsAMissingCopy", reportsAMissingCopy)
 	t.Run("fetchesACloneAndItsWorkTreeWithoutALockFailure", fetchesACloneAndItsWorkTreeWithoutALockFailure)
 	t.Run("reportsAFailedFetchInItsCopyOnly", reportsAFailedFetchInItsCopyOnly)
+	t.Run("reportsACopyWithChangesAsNotBehind", reportsACopyWithChangesAsNotBehind)
+	t.Run("reportsACopyWithNoGitDirAsFailed", reportsACopyWithNoGitDirAsFailed)
 }
 
-func fetchesOriginInTheCopy(t *testing.T) {
+func fetchesOriginAndReportsTheCopyBehind(t *testing.T) {
 	owner, agent := ownerAndAgentClonesOfOrigin(t)
 	pushed := pushOwnerCommit(t, owner)
 
-	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{agent}, []string{pushed})
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}})
 
 	require.NoError(t, err)
-	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: false, Err: nil}}, fetches)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: false, Behind: true, Err: nil}}, fetches)
 	originMain := revParse(t, agent, "origin/main")
 	require.Equal(t, pushed, originMain)
 }
@@ -497,21 +648,39 @@ func leavesACopyAtTheCommitUnfetched(t *testing.T) {
 	agentHead := revParse(t, agent, "HEAD")
 	pushOwnerCommit(t, owner)
 
-	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{agent}, []string{agentHead})
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: agentHead}})
 
 	require.NoError(t, err)
-	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: true, Err: nil}}, fetches)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: true, Behind: false, Err: nil}}, fetches)
 	originMain := revParse(t, agent, "origin/main")
 	require.Equal(t, agentHead, originMain)
+}
+
+func leavesALinkedWorkTreeAtTheCommitUnfetched(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	side := filepath.Join(t.TempDir(), "side")
+	runSteps(t, agent, [][]string{{"worktree", "add", "-b", "side", side}, {"pack-refs", "--all"}})
+	sideHead := revParse(t, side, "HEAD")
+	pushOwnerCommit(t, owner)
+
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: side, Branch: "side", Commit: sideHead}})
+
+	require.NoError(t, err)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: true, Behind: false, Err: nil}}, fetches)
+	originMain := revParse(t, agent, "origin/main")
+	require.Equal(t, sideHead, originMain)
 }
 
 func reportsAMissingCopy(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 
-	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{missing}, []string{"0123456"})
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: missing, Branch: "main", Commit: "0123456"}})
 
 	require.NoError(t, err)
-	require.Equal(t, []AgentCopyFetch{{Missing: true, AtCommit: false, Err: nil}}, fetches)
+	require.Equal(t, []AgentCopyFetch{{Missing: true, AtCommit: false, Behind: false, Err: nil}}, fetches)
 }
 
 func fetchesACloneAndItsWorkTreeWithoutALockFailure(t *testing.T) {
@@ -520,12 +689,12 @@ func fetchesACloneAndItsWorkTreeWithoutALockFailure(t *testing.T) {
 	runSteps(t, agent, [][]string{{"worktree", "add", "-b", "side", side}})
 	pushed := pushOwnerCommit(t, owner)
 
-	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{agent, side},
-		[]string{pushed, pushed})
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}, {Dir: side, Branch: "main", Commit: pushed}})
 
 	require.NoError(t, err)
-	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: false, Err: nil},
-		{Missing: false, AtCommit: false, Err: nil}}, fetches)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: false, Behind: true, Err: nil},
+		{Missing: false, AtCommit: false, Behind: false, Err: nil}}, fetches)
 	originMain := revParse(t, side, "origin/main")
 	require.Equal(t, pushed, originMain)
 }
@@ -536,8 +705,8 @@ func reportsAFailedFetchInItsCopyOnly(t *testing.T) {
 	runSteps(t, broken, [][]string{{"remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing")}})
 	pushed := pushOwnerCommit(t, owner)
 
-	fetches, err := FetchAgentCopies(context.Background(), runLocalScript, []string{broken, agent},
-		[]string{pushed, pushed})
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: broken, Branch: "main", Commit: pushed}, {Dir: agent, Branch: "main", Commit: pushed}})
 
 	require.NoError(t, err)
 	require.Len(t, fetches, 2)
@@ -547,9 +716,48 @@ func reportsAFailedFetchInItsCopyOnly(t *testing.T) {
 	require.Equal(t, pushed, originMain)
 }
 
-func TestFastForwardAgentCopy(t *testing.T) {
+func reportsACopyWithChangesAsNotBehind(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	pushed := pushOwnerCommit(t, owner)
+	writeFile(t, filepath.Join(agent, "agent.txt"), "agent\n")
+
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}})
+
+	require.NoError(t, err)
+	require.Equal(t, []AgentCopyFetch{{Missing: false, AtCommit: false, Behind: false, Err: nil}}, fetches)
+}
+
+func reportsACopyWithNoGitDirAsFailed(t *testing.T) {
+	notACopy := t.TempDir()
+
+	fetches, err := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: notACopy, Branch: "main", Commit: "0123456"}})
+
+	require.NoError(t, err)
+	require.Len(t, fetches, 1)
+	require.ErrorContains(t, fetches[0].Err, "fetch origin in the agent's copy "+notACopy+": it has no .git folder or file")
+}
+
+func TestFastForwardAgentCopies(t *testing.T) {
+	t.Run("movesABehindCopyToTheCommit", movesABehindCopyToTheCommit)
 	t.Run("skipsACopyWithItsOwnCommit", skipsACopyWithItsOwnCommit)
 	t.Run("skipsACopyLackingTheCommit", skipsACopyLackingTheCommit)
+	t.Run("skipsACopyThatChangedAfterTheFetch", skipsACopyThatChangedAfterTheFetch)
+}
+
+func movesABehindCopyToTheCommit(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	pushed := pushOwnerCommit(t, owner)
+	runSteps(t, agent, [][]string{{"fetch", "origin"}})
+
+	fastForwards, err := FastForwardAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}})
+
+	require.NoError(t, err)
+	require.Equal(t, []AgentCopyFastForward{{Merged: true, Err: nil}}, fastForwards)
+	agentHead := revParse(t, agent, "HEAD")
+	require.Equal(t, pushed, agentHead)
 }
 
 func skipsACopyWithItsOwnCommit(t *testing.T) {
@@ -560,10 +768,11 @@ func skipsACopyWithItsOwnCommit(t *testing.T) {
 	runSteps(t, agent, [][]string{{"fetch", "origin"}})
 	before := revParse(t, agent, "HEAD")
 
-	merged, err := FastForwardAgentCopy(context.Background(), runLocalScript, agent, "main", pushed)
+	fastForwards, err := FastForwardAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}})
 
 	require.NoError(t, err)
-	require.False(t, merged)
+	require.Equal(t, []AgentCopyFastForward{{Merged: false, Err: nil}}, fastForwards)
 	agentHead := revParse(t, agent, "HEAD")
 	require.Equal(t, before, agentHead)
 }
@@ -573,10 +782,30 @@ func skipsACopyLackingTheCommit(t *testing.T) {
 	pushed := pushOwnerCommit(t, owner)
 	before := revParse(t, agent, "HEAD")
 
-	merged, err := FastForwardAgentCopy(context.Background(), runLocalScript, agent, "main", pushed)
+	fastForwards, err := FastForwardAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}})
 
 	require.NoError(t, err)
-	require.False(t, merged)
+	require.Equal(t, []AgentCopyFastForward{{Merged: false, Err: nil}}, fastForwards)
+	agentHead := revParse(t, agent, "HEAD")
+	require.Equal(t, before, agentHead)
+}
+
+func skipsACopyThatChangedAfterTheFetch(t *testing.T) {
+	owner, agent := ownerAndAgentClonesOfOrigin(t)
+	pushed := pushOwnerCommit(t, owner)
+	fetches, fetchErr := FetchAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}})
+	require.NoError(t, fetchErr)
+	require.True(t, fetches[0].Behind)
+	writeFile(t, filepath.Join(agent, "agent.txt"), "agent\n")
+	before := revParse(t, agent, "HEAD")
+
+	fastForwards, err := FastForwardAgentCopies(context.Background(), runLocalScript,
+		[]AgentCopyTarget{{Dir: agent, Branch: "main", Commit: pushed}})
+
+	require.NoError(t, err)
+	require.Equal(t, []AgentCopyFastForward{{Merged: false, Err: nil}}, fastForwards)
 	agentHead := revParse(t, agent, "HEAD")
 	require.Equal(t, before, agentHead)
 }

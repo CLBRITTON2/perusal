@@ -139,8 +139,8 @@ func TestScanOwnerDirReusesTheRepositoryOpenedForAnUnchangedGitDir(t *testing.T)
 	agentDir := agentDirHolding(t, "repo")
 	rules := agentHostRules(t, agentDir, devDir)
 	lastScan := scannedOwnerDir(t, rules, runLocalScript, emptyOwnerScan())
-	// Open would find the side work tree's real top level, so only the last scan's repository carries this one.
-	cachedSideDir := filepath.Join(devDir, "cached-side")
+	// Open names the top level as git spells it, so only the last scan's repository carries this spelling of it.
+	cachedSideDir := strings.ToUpper(filepath.Join(devDir, "repo-side"))
 	lastScan.found.Repositories[1].Repository.Dir = cachedSideDir
 
 	scan := scannedOwnerDir(t, rules, runLocalScript, lastScan)

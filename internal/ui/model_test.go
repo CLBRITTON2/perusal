@@ -669,7 +669,7 @@ func foundAt(relativePath string, dir string) focus.FoundRepository {
 func TestReopenedOverview(t *testing.T) {
 	t.Run("handsTheFinderTheLastLoadedRows", handsTheFinderTheLastLoadedRows)
 	t.Run("keepsTheLastValuesOfARowFoundAgain", keepsTheLastValuesOfARowFoundAgain)
-	t.Run("refreshHandsTheFinderNoRows", refreshHandsTheFinderNoRows)
+	t.Run("refreshHandsTheFinderTheListedRows", refreshHandsTheFinderTheListedRows)
 }
 
 func handsTheFinderTheLastLoadedRows(t *testing.T) {
@@ -697,14 +697,15 @@ func keepsTheLastValuesOfARowFoundAgain(t *testing.T) {
 	require.Equal(t, overviewMsg{rows: []overviewRow{kept}}, loaded)
 }
 
-func refreshHandsTheFinderNoRows(t *testing.T) {
-	finder := &recordingFinder{lastFound: []focus.FoundRepository{foundAt("stale", "C:/dev/stale")}}
+func refreshHandsTheFinderTheListedRows(t *testing.T) {
+	finder := &recordingFinder{lastFound: []focus.FoundRepository{}}
 	model := overviewFoundBy(t, finder)
 
 	_, load := model.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
 	load()
 
-	require.Empty(t, finder.lastFound)
+	want := []focus.FoundRepository{foundAt("first", "C:/dev/first"), foundAt("org/elsewhere", "C:/dev/org/elsewhere")}
+	require.Equal(t, want, finder.lastFound)
 }
 
 // recordingFinder finds nothing and records the rows each call is handed.
@@ -2466,7 +2467,7 @@ func loadReadingOrder(t *testing.T, dir string, lastInputHash [sha256.Size]byte,
 	repository := gitrepo.Repository{Dir: dir}
 	status, err := repository.Status(context.Background())
 	require.NoError(t, err)
-	loaded := readingOrderRequest{repository: repository, files: status.Files, lastInputHash: lastInputHash,
+	loaded := readingOrderRequest{repository: repository, status: status, lastInputHash: lastInputHash,
 		lastOrder: lastOrder}.load()
 	require.IsType(t, readingOrderMsg{}, loaded)
 	return loaded.(readingOrderMsg)

@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -98,31 +97,69 @@ func (session *Session) Run(ctx context.Context, script string) ([]byte, error) 
 	return []byte(result.Output), nil
 }
 
-// The JSON WaitForChangedDirs' script prints. Every is set when the wait cannot say which dirs changed.
-type changedDirsOutput struct {
-	Every   bool  `json:"every"`
-	Indexes []int `json:"indexes"`
+// Head is the commit a copy at Dir has checked out and the ref its HEAD points to (empty when detached), as read from
+// its files, or Error, why they could not be read. Nothing here checks that Commit or Branch is well formed.
+type Head struct {
+	Dir    string `json:"dir"`
+	Commit string `json:"commit"`
+	Branch string `json:"branch"`
+	Error  string `json:"error"`
 }
 
-// WaitForChangedDirs waits up to timeout for a change to file or to anything under one of dirs, all Windows paths on
-// the host, and returns the dirs that changed, in the order of dirs. A change to file only ends the wait. The first
-// wait on a new set of paths, as in a new shell, and a watcher whose buffer overflowed return every one of dirs, since
-// nothing says which changed. Changes inside a .git's objects and logs do not count, since a commit that writes them
-// also moves a ref. A dir missing on the host is not watched.
+// HeadFileFunctions defines PowerShell functions that read a copy's HEAD from its files, with no git process.
+// perusalHeadFiles gives the git dir and the clone's .git a work tree at $dir uses, or $null when it has no .git folder
+// or file. perusalReadHead gives the Head of an object with dir, gitDir and commonDir. A reftable is an error, since
+// its refs are not in files.
+const HeadFileFunctions = "" +
+	// Shares delete, so git can still rename a ref over the file while it is open.
+	"function global:perusalReadText($path) { " +
+	"try { $stream = [IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite, Delete') } " +
+	"catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $null }; " +
+	"try { (New-Object IO.StreamReader -ArgumentList $stream).ReadToEnd() } finally { $stream.Dispose() } }; " +
+	"function global:perusalHeadFiles($dir) { " +
+	"$dotGit = Join-Path $dir '.git'; " +
+	"if (Test-Path -LiteralPath $dotGit -PathType Container) { " +
+	"return [pscustomobject]@{ gitDir = $dotGit; commonDir = $dotGit } }; " +
+	"if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) { return $null }; " +
+	"if ((perusalReadText $dotGit) -notmatch '^gitdir: (.+)') { return $null }; " +
+	"$gitDir = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, $Matches[1].Trim())); " +
+	"$commonText = perusalReadText (Join-Path $gitDir 'commondir'); if ($null -eq $commonText) { return $null }; " +
+	"[pscustomobject]@{ gitDir = $gitDir; " +
+	"commonDir = [IO.Path]::GetFullPath([IO.Path]::Combine($gitDir, $commonText.Trim())) } }; " +
+	"function global:perusalReadHead($head) { " +
+	"$read = [pscustomobject]@{ dir = $head.dir; commit = ''; branch = ''; error = '' }; " +
+	"if (Test-Path -LiteralPath (Join-Path $head.commonDir 'reftable')) { " +
+	"$read.error = 'its refs are in a reftable, which perusal does not read'; return $read }; " +
+	"$headText = perusalReadText (Join-Path $head.gitDir 'HEAD'); " +
+	"if ($null -eq $headText) { $read.error = 'it has no HEAD file'; return $read }; " +
+	"$headText = $headText.Trim(); if (-not $headText.StartsWith('ref: ')) { $read.commit = $headText; return $read }; " +
+	"$read.branch = $headText.Substring(5); " +
+	"$loose = perusalReadText (Join-Path $head.commonDir $read.branch); " +
+	"if ($null -ne $loose) { $read.commit = $loose.Trim(); return $read }; " +
+	"$packed = perusalReadText (Join-Path $head.commonDir 'packed-refs'); " +
+	"if ($null -ne $packed) { foreach ($line in $packed.Split([char]10)) { $line = $line.Trim(); " +
+	"if ($line.EndsWith(' ' + $read.branch)) { $read.commit = $line.Substring(0, $line.IndexOf(' ')); return $read } } }; " +
+	"$read.error = $read.branch + ' has no commit'; return $read }"
+
+// WaitForChangedHeads waits up to timeout for a change to file or to anything under one of dirs, all Windows paths on
+// the host, and returns the Head of each dir that changed, in the order of dirs. A change to file only ends the wait.
+// The first wait on a new set of paths, as in a new shell, and a watcher whose buffer overflowed return every dir's
+// Head, since nothing says which changed. Changes inside a .git's objects and logs do not count, since a commit that
+// writes them also moves a ref. A dir missing on the host is not watched, and its Head is an error.
 //
 // A commit in a linked work tree writes only under its clone's .git, so for a dir whose .git is a file the wait also
 // watches the folder that file names and the clone's refs\heads and packed-refs, as read when the watch is built. A
 // change under a clone's refs or packed-refs counts only for a dir whose checked-out commit it moved, and a change
 // under a clone's worktrees folder only for the linked work tree it belongs to.
-func (session *Session) WaitForChangedDirs(ctx context.Context, dirs []string, file string,
-	timeout time.Duration) ([]string, error) {
+func (session *Session) WaitForChangedHeads(ctx context.Context, dirs []string, file string,
+	timeout time.Duration) ([]Head, error) {
 	quotedDirs := make([]string, len(dirs))
 	for index, dir := range dirs {
 		quotedDirs[index] = QuotedString(dir)
 	}
 	separator := strings.LastIndexAny(file, `\/`)
 	if separator < 0 {
-		return []string{}, fmt.Errorf("ssh %s: watch %s: want a full path", session.host, file)
+		return []Head{}, fmt.Errorf("ssh %s: watch %s: want a full path", session.host, file)
 	}
 	// Events queue in the shell between waits, so a change made while a take ran still counts. Each event carries the
 	// index of the dir its watcher watches, -1 for file and for a clone's refs. $global:perusalHeads holds each dir's
@@ -135,11 +172,7 @@ func (session *Session) WaitForChangedDirs(ctx context.Context, dirs []string, f
 			"Get-EventSubscriber | Where-Object SourceIdentifier -like 'perusal-*' | Unregister-Event; " +
 			"Get-Event | Remove-Event; " +
 			"@($global:perusalWatchers) | Where-Object { $null -ne $_ } | ForEach-Object { $_.Dispose() }; " +
-			// Shares delete, so git can still rename a ref over the file while it is open.
-			"function global:perusalReadText($path) { " +
-			"try { $stream = [IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite, Delete') } " +
-			"catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $null }; " +
-			"try { (New-Object IO.StreamReader -ArgumentList $stream).ReadToEnd() } finally { $stream.Dispose() } }; " +
+			HeadFileFunctions + "; " +
 			"function global:perusalTreeWatcher($path, $index) { " +
 			"if (Test-Path -LiteralPath $path -PathType Container) { [pscustomobject]@{ watcher = " +
 			"(New-Object IO.FileSystemWatcher -ArgumentList $path " +
@@ -147,25 +180,10 @@ func (session *Session) WaitForChangedDirs(ctx context.Context, dirs []string, f
 			"function global:perusalIsUnder($path, $dir) { " +
 			"$path.Equals($dir, [StringComparison]::OrdinalIgnoreCase) -or " +
 			"$path.StartsWith($dir + '\\', [StringComparison]::OrdinalIgnoreCase) }; " +
-			"function global:perusalHeadCommit($head) { " +
-			"$headText = perusalReadText (Join-Path $head.gitDir 'HEAD'); if ($null -eq $headText) { return '' }; " +
-			"$headText = $headText.Trim(); if (-not $headText.StartsWith('ref: ')) { return $headText }; " +
-			"$ref = $headText.Substring(5); " +
-			"$loose = perusalReadText (Join-Path $head.commonDir $ref); if ($null -ne $loose) { return $loose.Trim() }; " +
-			"$packed = perusalReadText (Join-Path $head.commonDir 'packed-refs'); if ($null -eq $packed) { return '' }; " +
-			"foreach ($line in $packed.Split([char]10)) { $line = $line.Trim(); " +
-			"if ($line.EndsWith(' ' + $ref)) { return $line.Substring(0, $line.IndexOf(' ')) } }; return '' }; " +
 			"$global:perusalHeads = @(for ($index = 0; $index -lt $dirs.Count; $index++) { " +
-			"$dotGit = Join-Path $dirs[$index] '.git'; " +
-			"if (Test-Path -LiteralPath $dotGit -PathType Container) { $gitDir = $dotGit; $commonDir = $dotGit } " +
-			"elseif (Test-Path -LiteralPath $dotGit -PathType Leaf) { " +
-			"if ((perusalReadText $dotGit) -notmatch '^gitdir: (.+)') { continue }; " +
-			"$gitDir = [IO.Path]::GetFullPath([IO.Path]::Combine($dirs[$index], $Matches[1].Trim())); " +
-			"$commonText = perusalReadText (Join-Path $gitDir 'commondir'); if ($null -eq $commonText) { continue }; " +
-			"$commonDir = [IO.Path]::GetFullPath([IO.Path]::Combine($gitDir, $commonText.Trim())) } " +
-			"else { continue }; " +
-			"$head = [pscustomobject]@{ index = $index; gitDir = $gitDir; commonDir = $commonDir; commit = '' }; " +
-			"$head.commit = perusalHeadCommit $head; $head }); " +
+			"$files = perusalHeadFiles $dirs[$index]; if ($null -eq $files) { continue }; " +
+			"$head = [pscustomobject]@{ index = $index; dir = $dirs[$index]; gitDir = $files.gitDir; " +
+			"commonDir = $files.commonDir; commit = '' }; $head.commit = (perusalReadHead $head).commit; $head }); " +
 			"$linkedHeads = @($global:perusalHeads | Where-Object { $_.gitDir -ne $_.commonDir }); " +
 			"$fileWatcher = New-Object IO.FileSystemWatcher -ArgumentList " + QuotedString(file[:separator]) + ", " +
 			QuotedString(file[separator+1:]) + "; " +
@@ -203,33 +221,30 @@ func (session *Session) WaitForChangedDirs(ctx context.Context, dirs []string, f
 			"-or $path.StartsWith((Join-Path $_.commonDir 'packed-refs'), [StringComparison]::OrdinalIgnoreCase) }); " +
 			"$inWorktrees = @($global:perusalHeads | " +
 			"Where-Object { perusalIsUnder $path (Join-Path $_.commonDir 'worktrees') }).Count -gt 0; " +
-			"if ($headsSharingRefs.Count -gt 0) { foreach ($head in $headsSharingRefs) { $commit = perusalHeadCommit $head; " +
+			"if ($headsSharingRefs.Count -gt 0) { foreach ($head in $headsSharingRefs) { $commit = (perusalReadHead $head).commit; " +
 			"if ($commit -ne $head.commit) { $head.commit = $commit; $changedIndexes[$head.index] = $true; " +
 			"$woken = $true } } } " +
 			"elseif ($inWorktrees) { foreach ($head in @($global:perusalHeads | " +
 			"Where-Object { $_.gitDir -ne $_.commonDir -and (perusalIsUnder $path $_.gitDir) })) { " +
-			"$head.commit = perusalHeadCommit $head; $changedIndexes[$head.index] = $true; $woken = $true } } " +
+			"$head.commit = (perusalReadHead $head).commit; $changedIndexes[$head.index] = $true; $woken = $true } } " +
 			"else { $woken = $true; if ($fileEvent.MessageData -ge 0) { $changedIndexes[$fileEvent.MessageData] = $true } } } }",
-		"ConvertTo-Json -Compress -InputObject @{ every = $every; indexes = @($changedIndexes.Keys) }",
+		"$readIndexes = @(for ($index = 0; $index -lt $dirs.Count; $index++) { " +
+			"if ($every -or $changedIndexes.ContainsKey($index)) { $index } })",
+		"ConvertTo-Json -Compress -InputObject @(foreach ($index in $readIndexes) { " +
+			"$head = @($global:perusalHeads | Where-Object index -eq $index); " +
+			"if ($head.Count -gt 0) { perusalReadHead $head[0] } " +
+			"else { [pscustomobject]@{ dir = $dirs[$index]; commit = ''; branch = ''; " +
+			"error = 'it has no .git folder or file' } } })",
 	}, "; ")
 	output, err := session.Run(ctx, script)
 	if err != nil {
-		return []string{}, fmt.Errorf("watch %s and %d work trees: %w", file, len(dirs), err)
+		return []Head{}, fmt.Errorf("watch %s and %d work trees: %w", file, len(dirs), err)
 	}
-	var changed changedDirsOutput
-	if err := json.Unmarshal(output, &changed); err != nil {
-		return []string{}, fmt.Errorf("ssh %s: watch %s: read %q: %w", session.host, file, output, err)
+	var heads []Head
+	if err := json.Unmarshal(output, &heads); err != nil {
+		return []Head{}, fmt.Errorf("ssh %s: watch %s: read %q: %w", session.host, file, output, err)
 	}
-	if changed.Every {
-		return slices.Clone(dirs), nil
-	}
-	changedDirs := []string{}
-	for index, dir := range dirs {
-		if slices.Contains(changed.Indexes, index) {
-			changedDirs = append(changedDirs, dir)
-		}
-	}
-	return changedDirs, nil
+	return heads, nil
 }
 
 // Close stops the shell, if one is running.

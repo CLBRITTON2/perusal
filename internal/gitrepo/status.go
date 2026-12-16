@@ -60,8 +60,8 @@ type Tracking struct {
 	Behind       int
 }
 
-// parseStatus reads the NUL-separated output of git status --porcelain=v2 --branch -z.
-func parseStatus(output []byte) (Status, error) {
+// ParseStatus reads the NUL-separated output of git status --porcelain=v2 --branch -z.
+func ParseStatus(output []byte) (Status, error) {
 	if len(output) == 0 {
 		return Status{}, errors.New("parse git status: no output, want at least the branch headers")
 	}

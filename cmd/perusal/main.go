@@ -27,6 +27,9 @@ func main() {
 }
 
 func run(args []string) error {
+	if err := gitrepo.VerifyGitVersion(context.Background()); err != nil {
+		return err
+	}
 	if len(args) > 0 && args[0] == "follow" {
 		return runFollow(args[1:])
 	}

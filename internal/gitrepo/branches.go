@@ -16,20 +16,57 @@ type Branch struct {
 	Tracking
 }
 
-func (r Repository) Branches(ctx context.Context) ([]Branch, error) {
-	format := strings.Join([]string{"%(HEAD)", "%(refname:lstrip=2)", "%(upstream:short)", "%(upstream:track,nobracket)",
-		"%(worktreepath)"}, refFieldSeparator)
-	output, err := r.git(ctx, "for-each-ref", "--format="+format, "refs/heads")
+// Ref is the short name, such as origin/fix/x, and Name the part after the remote, such as fix/x.
+type RemoteBranch struct {
+	Ref  string
+	Name string
+}
+
+// Remotes names the configured remotes, which BranchesAndRemoteBranches needs to split a remote branch's name.
+func (r Repository) Remotes(ctx context.Context) ([]string, error) {
+	output, err := r.git(ctx, "remote")
 	if err != nil {
 		return nil, err
 	}
+	return strings.Fields(string(output)), nil
+}
+
+// BranchesAndRemoteBranches lists the local branches with their upstreams and the remote branches, skipping each
+// remote's HEAD, in one git run. remotes is what Remotes returned.
+func (r Repository) BranchesAndRemoteBranches(ctx context.Context, remotes []string) ([]Branch, []RemoteBranch, error) {
+	// Longest first, since a remote name may hold a slash: team/fork/main belongs to team/fork rather than team.
+	longestFirst := slices.SortedFunc(slices.Values(remotes), func(first string, second string) int {
+		return len(second) - len(first)
+	})
+	format := strings.Join([]string{"%(refname)", "%(HEAD)", "%(upstream:short)", "%(upstream:track,nobracket)",
+		"%(worktreepath)", "%(symref)"}, refFieldSeparator)
+	output, err := r.git(ctx, "for-each-ref", "--format="+format, "refs/heads", "refs/remotes")
+	if err != nil {
+		return nil, nil, err
+	}
 	branches := []Branch{}
+	remoteBranches := []RemoteBranch{}
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Split(strings.TrimSuffix(line, "\n"), fieldSeparator)
-		if len(fields) != 5 {
-			return nil, fmt.Errorf("parse git for-each-ref line %q: want 5 fields, got %d", line, len(fields))
+		if len(fields) != 6 {
+			return nil, nil, fmt.Errorf("parse git for-each-ref line %q: want 6 fields, got %d", line, len(fields))
 		}
-		branch := Branch{Name: fields[1], Current: fields[0] == "*", Tracking: Tracking{Upstream: fields[2]}}
+		name, isLocal := strings.CutPrefix(fields[0], "refs/heads/")
+		if !isLocal {
+			if fields[5] != "" {
+				continue
+			}
+			ref := strings.TrimPrefix(fields[0], "refs/remotes/")
+			index := slices.IndexFunc(longestFirst, func(remote string) bool { return strings.HasPrefix(ref, remote+"/") })
+			if index < 0 {
+				return nil, nil, fmt.Errorf("name the remote of refs/remotes/%s in %s: no remote in %q matches it, "+
+					"git update-ref -d refs/remotes/%s deletes it", ref, r.Dir, longestFirst, ref)
+			}
+			remoteBranches = append(remoteBranches, RemoteBranch{Ref: ref,
+				Name: strings.TrimPrefix(ref, longestFirst[index]+"/")})
+			continue
+		}
+		branch := Branch{Name: name, Current: fields[1] == "*", Tracking: Tracking{Upstream: fields[2]}}
 		// %(worktreepath) also names the current work tree for the current branch.
 		if !branch.Current {
 			branch.OtherWorkTree = fields[4]
@@ -45,7 +82,8 @@ func (r Repository) Branches(ctx context.Context) ([]Branch, error) {
 				direction, countText, _ := strings.Cut(part, " ")
 				count, err := strconv.Atoi(countText)
 				if err != nil {
-					return nil, fmt.Errorf("parse git for-each-ref line %q: parse upstream track %q: %w", line, track, err)
+					return nil, nil, fmt.Errorf("parse git for-each-ref line %q: parse upstream track %q: %w", line, track,
+						err)
 				}
 				switch direction {
 				case "ahead":
@@ -53,54 +91,14 @@ func (r Repository) Branches(ctx context.Context) ([]Branch, error) {
 				case "behind":
 					branch.Behind = count
 				default:
-					return nil, fmt.Errorf("parse git for-each-ref line %q: parse upstream track %q: unknown direction %q",
-						line, track, direction)
+					return nil, nil, fmt.Errorf("parse git for-each-ref line %q: parse upstream track %q: unknown "+
+						"direction %q", line, track, direction)
 				}
 			}
 		}
 		branches = append(branches, branch)
 	}
-	return branches, nil
-}
-
-// Ref is the short name, such as origin/fix/x, and Name the part after the remote, such as fix/x.
-type RemoteBranch struct {
-	Ref  string
-	Name string
-}
-
-// RemoteBranches skips each remote's HEAD.
-func (r Repository) RemoteBranches(ctx context.Context) ([]RemoteBranch, error) {
-	remotesOutput, err := r.git(ctx, "remote")
-	if err != nil {
-		return nil, err
-	}
-	remotes := strings.Fields(string(remotesOutput))
-	// Longest first, since a remote name may hold a slash: team/fork/main belongs to team/fork rather than team.
-	slices.SortFunc(remotes, func(first string, second string) int { return len(second) - len(first) })
-	format := strings.Join([]string{"%(symref)", "%(refname:lstrip=2)"}, refFieldSeparator)
-	output, err := r.git(ctx, "for-each-ref", "--format="+format, "refs/remotes")
-	if err != nil {
-		return nil, err
-	}
-	branches := []RemoteBranch{}
-	for line := range strings.Lines(string(output)) {
-		fields := strings.Split(strings.TrimSuffix(line, "\n"), fieldSeparator)
-		if len(fields) != 2 {
-			return nil, fmt.Errorf("parse git for-each-ref line %q: want 2 fields, got %d", line, len(fields))
-		}
-		if fields[0] != "" {
-			continue
-		}
-		ref := fields[1]
-		index := slices.IndexFunc(remotes, func(remote string) bool { return strings.HasPrefix(ref, remote+"/") })
-		if index < 0 {
-			return nil, fmt.Errorf("name the remote of refs/remotes/%s in %s: no remote in %q matches it, "+
-				"git update-ref -d refs/remotes/%s deletes it", ref, r.Dir, remotes, ref)
-		}
-		branches = append(branches, RemoteBranch{Ref: ref, Name: strings.TrimPrefix(ref, remotes[index]+"/")})
-	}
-	return branches, nil
+	return branches, remoteBranches, nil
 }
 
 // SwitchTracking creates the local branch for ref and switches to it, where a plain switch is ambiguous when two

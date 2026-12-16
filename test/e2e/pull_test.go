@@ -5,6 +5,7 @@ package e2e_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,6 +24,8 @@ func TestPull(t *testing.T) {
 	t.Run("rebaseMovesABranchOntoTheDefaultBranch", rebaseMovesABranchOntoTheDefaultBranch)
 	t.Run("cherryPickPutsAWorkTreeBranchsCommitOnMain", cherryPickPutsAWorkTreeBranchsCommitOnMain)
 	t.Run("pullFromAMissingRemoteShowsGitsError", pullFromAMissingRemoteShowsGitsError)
+	t.Run("syncAllWithNothingNewKeepsTheRowsThenPullsANewCommit",
+		syncAllWithNothingNewKeepsTheRowsThenPullsANewCommit)
 }
 
 func pullFastForwardsABranchThatIsBehind(t *testing.T) {
@@ -97,7 +100,7 @@ func syncAllShowsAFailedFetchAndSyncsTheOtherRows(t *testing.T) {
 	perusal := startPerusalOnTheOverview(t, ownerDir, project, 1200, "repositories")
 	perusal.WaitForTextGone(t, "loading...")
 	perusal.SendKeys(t, "F")
-	screen := perusal.WaitForText(t, "sync failed: run git fetch --prune origin in "+filepath.ToSlash(broken))
+	screen := perusal.WaitForText(t, "sync failed: run git fetch --porcelain --prune origin in "+filepath.ToSlash(broken))
 	require.Equal(t, 1, strings.Count(screen, "run git fetch"))
 	projectHead := testutil.GitOutput(t, project, "rev-parse", "HEAD")
 	require.Equal(t, projectCommit, projectHead)
@@ -199,6 +202,44 @@ func pullFromAMissingRemoteShowsGitsError(t *testing.T) {
 	perusal := startPerusalOnTheOverview(t, ownerDir, clone, 320, "nothing to pull")
 	perusal.SendKeys(t, "p")
 	perusal.WaitForText(t, "does not appear to be a git repository")
+}
+
+// alpha's status poll runs during the sync too, so its status calls are left out.
+func syncAllWithNothingNewKeepsTheRowsThenPullsANewCommit(t *testing.T) {
+	ownerDir := t.TempDir()
+	bravoBare := ""
+	for name, linkedCount := range map[string]int{"alpha": 3, "bravo": 2, "charlie": 2} {
+		clone := filepath.Join(ownerDir, name)
+		bare := testutil.CloneThroughBareOrigin(t, clone)
+		if name == "bravo" {
+			bravoBare = bare
+		}
+		for index := range linkedCount {
+			branch := name + "-" + strconv.Itoa(index)
+			testutil.GitOutput(t, clone, "worktree", "add", "-b", branch, filepath.Join(ownerDir, branch))
+		}
+		testutil.GitOutput(t, filepath.Join(ownerDir, name+"-0"), "push", "--set-upstream", "origin", name+"-0")
+		testutil.DenyGuestWritesToGitDir(t, clone)
+	}
+	traceDir := traceGitProcesses(t)
+	perusal := startTracedPerusalOnTheOverview(t, ownerDir, traceDir, "charlie-1")
+	tracedBefore := traceFiles(t, traceDir)
+
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository, nothing to pull")
+	synced := []tracedCommand{}
+	for _, command := range tracedGitCommands(t, traceDir, tracedBefore) {
+		if command.verb != "status" || filepath.Base(command.workTree) != "alpha" {
+			synced = append(synced, command)
+		}
+	}
+	pushedCommit := testutil.PushCommitFromAnotherClone(t, bravoBare, "remote.txt")
+	perusal.SendKeys(t, "F")
+	perusal.WaitForText(t, "synced every repository, pulled bravo")
+
+	require.LessOrEqual(t, len(synced), 24, "%v", synced)
+	bravoHead := testutil.GitOutput(t, filepath.Join(ownerDir, "bravo"), "rev-parse", "HEAD")
+	require.Equal(t, pushedCommit, bravoHead)
 }
 
 // loadedText shows once the focused row has loaded.
