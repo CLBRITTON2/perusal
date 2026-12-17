@@ -82,6 +82,11 @@ var (
 	fullNoteKey         = key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "full note"))
 	// Not enter: this popup opens on its own, so a key already on its way must not confirm it.
 	confirmCreateKey = key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "create"))
+
+	fullErrorKey       = key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "full error"))
+	closeErrorKey      = key.NewBinding(key.WithKeys("esc", "enter"), key.WithHelp("esc", "close"))
+	scrollErrorDownKey = key.NewBinding(key.WithKeys("j", "down"), key.WithHelp("j/k", "scroll"))
+	scrollErrorUpKey   = key.NewBinding(key.WithKeys("k", "up"))
 )
 
 var (

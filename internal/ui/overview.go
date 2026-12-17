@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -93,7 +94,7 @@ type syncedAllMsg struct {
 	rows               []repositoryRow
 	pulled             []string
 	skippedWithChanges int
-	failures           []string
+	failures           []error
 }
 
 type overviewRowMsg struct {
@@ -106,8 +107,9 @@ type overviewRowFailureMsg struct {
 }
 
 type syncFailureMsg struct {
-	dir string
-	err error
+	title string
+	dir   string
+	err   error
 }
 
 type pullRequest struct {
@@ -119,15 +121,15 @@ func (r pullRequest) pull() tea.Msg {
 	repository := r.kept.Repository
 	stamps, err := repository.StateFileStamps()
 	if err != nil {
-		return syncFailureMsg{dir: repository.Dir, err: err}
+		return syncFailureMsg{title: "Pull failed", dir: repository.Dir, err: err}
 	}
 	moved, err := repository.FetchUpstream(ctx)
 	if err != nil {
-		return syncFailureMsg{dir: repository.Dir, err: err}
+		return syncFailureMsg{title: "Pull failed", dir: repository.Dir, err: err}
 	}
 	workTreeStatus, err := repository.Status(ctx)
 	if err != nil {
-		return syncFailureMsg{dir: repository.Dir, err: err}
+		return syncFailureMsg{title: "Pull failed", dir: repository.Dir, err: err}
 	}
 	notice := "pulled " + r.kept.RelativePath
 	if workTreeStatus.Behind == 0 {
@@ -136,11 +138,11 @@ func (r pullRequest) pull() tea.Msg {
 			return syncedMsg{row: row, notice: notice}
 		}
 	} else if err := repository.FastForwardToUpstream(ctx); err != nil {
-		return syncFailureMsg{dir: repository.Dir, err: err}
+		return syncFailureMsg{title: "Pull failed", dir: repository.Dir, err: err}
 	}
 	row, err := loadStampedOverviewRow(ctx, r.kept.FoundRepository, onceCloneRefs(ctx, repository), r.kept.lastMerge)
 	if err != nil {
-		return syncFailureMsg{dir: repository.Dir, err: err}
+		return syncFailureMsg{title: "Pull failed", dir: repository.Dir, err: err}
 	}
 	return syncedMsg{row: row, notice: notice}
 }
@@ -182,12 +184,12 @@ func (r rebaseRequest) rebase() tea.Msg {
 	dir := r.found.Repository.Dir
 	base, err := r.found.Repository.RebaseOntoDefault(context.Background())
 	if err != nil {
-		return syncFailureMsg{dir: dir, err: err}
+		return syncFailureMsg{title: "Rebase failed", dir: dir, err: err}
 	}
 	row, err := loadStampedOverviewRow(context.Background(), r.found,
 		onceCloneRefs(context.Background(), r.found.Repository), mergeCheck{})
 	if err != nil {
-		return syncFailureMsg{dir: dir, err: err}
+		return syncFailureMsg{title: "Rebase failed", dir: dir, err: err}
 	}
 	return syncedMsg{row: row, notice: "rebased " + r.found.RelativePath + " onto " + base.Ref}
 }
@@ -228,12 +230,13 @@ func (r syncAllRequest) syncAll() tea.Msg {
 	}
 	group.Wait()
 	msg := syncedAllMsg{dirs: dirsOf(foundOf(r.kept)), rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0,
-		failures: []string{}}
+		failures: []error{}}
 	for _, row := range synced {
 		switch {
 		case row.err != nil:
-			if !slices.Contains(msg.failures, row.err.Error()) {
-				msg.failures = append(msg.failures, row.err.Error())
+			sameText := func(failure error) bool { return failure.Error() == row.err.Error() }
+			if !slices.ContainsFunc(msg.failures, sameText) {
+				msg.failures = append(msg.failures, row.err)
 			}
 			continue
 		case row.pulled:
@@ -258,14 +261,20 @@ func (r syncAllRequest) syncAll() tea.Msg {
 	}
 	moveErrs, err := r.agentHost.MoveCopiesToOwnerHeads(ctx, heads)
 	if err != nil {
-		msg.failures = append(msg.failures, r.agentHost.Name+": "+err.Error())
+		msg.failures = append(msg.failures, agentHostFailure{place: r.agentHost.Name, err: err})
 	}
 	for index, moveErr := range moveErrs {
 		if moveErr != nil {
-			msg.failures = append(msg.failures, r.agentHost.Name+" "+cleanRows[index].RelativePath+": "+moveErr.Error())
+			msg.failures = append(msg.failures,
+				agentHostFailure{place: r.agentHost.Name + " " + cleanRows[index].RelativePath, err: moveErr})
 		}
 	}
-	r.agentHost.RecordSyncAll(focus.SyncAllResult{FinishedAt: time.Now().Format(time.RFC3339), Failures: msg.failures})
+	failureTexts := []string{}
+	for _, failure := range msg.failures {
+		failureTexts = append(failureTexts, failure.Error())
+	}
+	r.agentHost.RecordSyncAll(focus.SyncAllResult{FinishedAt: time.Now().Format(time.RFC3339),
+		Failures: failureTexts})
 	return msg
 }
 
@@ -416,7 +425,7 @@ type switchRequest struct {
 
 func (r switchRequest) switchAndPull() tea.Msg {
 	if err := r.kept.Repository.Switch(context.Background(), r.branch); err != nil {
-		return syncFailureMsg{dir: r.kept.Repository.Dir, err: err}
+		return syncFailureMsg{title: "Switch failed", dir: r.kept.Repository.Dir, err: err}
 	}
 	return pullRequest{kept: r.kept}.pull()
 }
@@ -704,14 +713,15 @@ func (m Model) withOverviewListed(listed []overviewRow) Model {
 // A row git fails on while pending leaves the table, and a reloaded one keeps its last load.
 func (m Model) withOverviewRowFailed(msg overviewRowFailureMsg) Model {
 	index := slices.IndexFunc(m.overviewRows, isRowAt(msg.dir))
+	failure := m.failureReport("Load failed", msg.dir, msg.err)
 	if index < 0 {
-		return m.withFooterError(msg.err.Error())
+		return m.withFooterFailure(failure)
 	}
 	if _, isPending := m.overviewRows[index].(pendingRow); !isPending {
-		return m.withFooterError(msg.err.Error())
+		return m.withFooterFailure(failure)
 	}
 	rows := slices.Delete(slices.Clone(m.overviewRows), index, index+1)
-	return m.withOverviewRows(rows).withFooterError("skipped " + msg.err.Error())
+	return m.withOverviewRows(rows).withFooterFailure(failure)
 }
 
 // withOverviewRows lists the shown rows and keeps the selected row, or else the shown row nearest it in rows, or else
@@ -942,8 +952,9 @@ type cherryPickRequest struct {
 
 func (r cherryPickRequest) cherryPick() tea.Msg {
 	picked, err := r.mainClone.Repository.CherryPickBranch(context.Background(), r.branch)
-	return popupResult(r.mainClone.Repository.Dir, err, "cherry-picked "+pluralize(picked, "commit")+" from "+
-		r.branch+" onto "+r.mainClone.defaultBranch.Name+" in "+r.mainClone.RelativePath)
+	return popupResult("Cherry-pick failed", r.mainClone.Repository.Dir, err, "cherry-picked "+
+		pluralize(picked, "commit")+" from "+r.branch+" onto "+r.mainClone.defaultBranch.Name+" in "+
+		r.mainClone.RelativePath)
 }
 
 func (m Model) cherryPickRepositoryRow(row repositoryRow) (tea.Model, tea.Cmd) {
@@ -1190,13 +1201,30 @@ func (m Model) withOverviewSynced(msg syncedMsg) (tea.Model, tea.Cmd) {
 	return m, m.reloadStatus()
 }
 
+func (m Model) syncAllReport(failures []error) errorReport {
+	body := []string{}
+	for _, failure := range failures {
+		report := m.failureReport("", "", failure)
+		var hostFailure agentHostFailure
+		if errors.As(failure, &hostFailure) {
+			report = errorReport{title: "", body: failureBody(hostFailure.err, ""), place: hostFailure.place}
+		}
+		paragraph := strings.Join(report.body, " ")
+		if report.place != "" {
+			paragraph = report.place + ": " + paragraph
+		}
+		body = append(body, paragraph)
+	}
+	return errorReport{title: "Sync all failed", body: body, place: ""}
+}
+
 func (m Model) withOverviewSyncedAll(msg syncedAllMsg) (tea.Model, tea.Cmd) {
 	m.syncing = withoutDirs(m.syncing, msg.dirs)
 	for _, row := range msg.rows {
 		m = m.withOverviewRow(row)
 	}
 	if len(msg.failures) > 0 {
-		m = m.withFooterError("sync failed: " + strings.Join(msg.failures, ", "))
+		m = m.withErrorPopup(m.syncAllReport(msg.failures))
 	} else {
 		notice := "synced every repository, "
 		if len(msg.pulled) == 0 {
@@ -1266,7 +1294,7 @@ func (m Model) overviewTableInnerHeight() int {
 }
 
 func (m Model) acceptsOverviewMouse() bool {
-	return m.mode == modeOverview && m.popup.kind == noPopup
+	return m.mode == modeOverview && m.popup.kind == noPopup && !m.errorPopup.open
 }
 
 // The table's first row sits under the header and the table's top border.

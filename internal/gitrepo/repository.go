@@ -515,7 +515,8 @@ func (r Repository) RebaseOntoDefault(ctx context.Context) (RemoteBranch, error)
 	if err := r.run(ctx, "rebase", "--abort"); err != nil {
 		return RemoteBranch{}, errors.Join(rebaseErr, err)
 	}
-	return RemoteBranch{}, fmt.Errorf("aborted the rebase onto %s, so the branch is as it was: %w", base.Ref, rebaseErr)
+	return RemoteBranch{}, fmt.Errorf("%w onto %s, so the branch is as it was: %w", ErrRebaseAborted, base.Ref,
+		rebaseErr)
 }
 
 // Switch creates branch from the remote branch of that name when it exists only there.
@@ -826,8 +827,27 @@ func runGit(ctx context.Context, r Repository, args []string, input string, envi
 	output, err := command.Output()
 	if err != nil {
 		// Carries stdout too: git commit with nothing staged explains itself only there.
-		return output, fmt.Errorf("run git %s in %s: %w: %s", strings.Join(args, " "), r.Dir, err,
-			strings.TrimSpace(stderr.String()+"\n"+string(output)))
+		return output, &CommandError{Args: args, Dir: r.Dir,
+			Message: strings.TrimSpace(stderr.String() + "\n" + string(output)), Err: err}
 	}
 	return output, nil
+}
+
+// ErrRebaseAborted marks a rebase that stopped on a conflict and was aborted, which leaves the branch as it was.
+var ErrRebaseAborted = errors.New("aborted the rebase")
+
+// CommandError is a git run that failed. Message is git's stderr, then its stdout.
+type CommandError struct {
+	Args    []string
+	Dir     string
+	Message string
+	Err     error
+}
+
+func (e *CommandError) Error() string {
+	return fmt.Sprintf("run git %s in %s: %v: %s", strings.Join(e.Args, " "), e.Dir, e.Err, e.Message)
+}
+
+func (e *CommandError) Unwrap() error {
+	return e.Err
 }

@@ -219,7 +219,7 @@ func TestNewBranch(t *testing.T) {
 		isCreatedFromTheDefaultBranchWithTheUncommittedFiles)
 	t.Run("isRefusedWhenTheDefaultBranchIsUnknown", isRefusedWhenTheDefaultBranchIsUnknown)
 	t.Run("needsAName", needsAName)
-	t.Run("showsGitsRefusalInThePopup", showsGitsRefusalInThePopup)
+	t.Run("showsGitsRefusalInTheErrorPopupOverIt", showsGitsRefusalInTheErrorPopupOverIt)
 }
 
 func isCreatedFromTheDefaultBranchWithTheUncommittedFiles(t *testing.T) {
@@ -267,16 +267,17 @@ func needsAName(t *testing.T) {
 	require.Equal(t, "the name is required", model.popup.err)
 }
 
-func showsGitsRefusalInThePopup(t *testing.T) {
+func showsGitsRefusalInTheErrorPopupOverIt(t *testing.T) {
 	model := branchesOf(t, gitrepo.Status{Branch: "fix"}, originMain())
 	model = update(t, model, tea.KeyPressMsg{Code: 'n', Text: "n"})
 	model = update(t, model, tea.KeyPressMsg{Code: tea.KeyEnter})
 
-	model = update(t, model, popupFailureMsg{dir: "C:/dev/repo", err: errors.New("a branch named 'main' already exists")})
+	model = update(t, model, popupFailureMsg{title: "Create branch failed", dir: "C:/dev/repo",
+		err: errors.New("a branch named 'main' already exists")})
 
 	require.Equal(t, newBranchPopup, model.popup.kind)
 	require.False(t, model.popup.running)
-	require.Contains(t, model.popup.err, "already exists")
+	require.Equal(t, []string{"A branch named 'main' already exists."}, model.errorPopup.report.body)
 }
 
 func TestRemoteOnlyBranchesDropsShadowedOnes(t *testing.T) {

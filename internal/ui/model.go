@@ -125,9 +125,11 @@ type ViewState struct {
 	HidingOverviewRowsWithNoWork bool `json:"hidingOverviewRowsWithNoWork"`
 }
 
+// failure is set for an error that has more to it than the footer line, which e opens.
 type footer struct {
 	text    string
 	isError bool
+	failure errorReport
 }
 
 type commitDiff struct {
@@ -150,9 +152,10 @@ type Model struct {
 	agentHost      AgentHost
 	mode           screenMode
 	popup          popupState
+	errorPopup     errorPopup
 	footer         footer
 	// The poll sends a take failure only when it changes, so the footer shows it until the next one.
-	takeFailure       string
+	takeFailure       error
 	ownerStateFailure string
 
 	// overview lists the overviewRows that overviewQuery matches and hidingRowsWithNoWork leaves.
@@ -346,10 +349,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case FocusRejection:
 		return m.withRejection(msg), nil
 	case TakeFailure:
-		m.takeFailure = sanitizeSingleLine(msg.Reason)
+		m.takeFailure = msg.Err
 		return m, nil
 	case OwnerStateFailure:
-		m.ownerStateFailure = sanitizeSingleLine(msg.Reason)
+		m.ownerStateFailure = msg.Reason
 		return m, nil
 	case pollTickMsg:
 		m = m.withWorkTreeOffer()
@@ -455,7 +458,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.dir == m.repository.Dir {
 			m = m.withModeClosed(modeBranches)
 		}
-		return m.withFooterError(msg.err.Error()), nil
+		return m.withFooterFailure(m.failureReport("Load failed", msg.dir, msg.err)), nil
 	case branchSwitchMsg:
 		if msg.dir != m.repository.Dir {
 			return m.withFooterNotice("switched " + msg.dir + " to " + msg.branch), nil
@@ -482,7 +485,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.dir == m.repository.Dir {
 			m = m.withModeClosed(modeWorkTrees)
 		}
-		return m.withFooterError(msg.err.Error()), nil
+		return m.withFooterFailure(m.failureReport("Load failed", msg.dir, msg.err)), nil
 	case workTreeOpenedMsg:
 		return m.withFocusedRepository(msg.repository)
 	case workTreeDeleteCheckMsg:
@@ -505,27 +508,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.withOverviewRowFailed(msg).withOverviewSortedOnLastLoad(), nil
 	case syncFailureMsg:
 		m.syncing = withoutDirs(m.syncing, []string{msg.dir})
-		return m.withFooterError(msg.err.Error()), nil
+		return m.withErrorPopup(m.failureReport(msg.title, msg.dir, msg.err)), nil
 	case popupFailureMsg:
-		if msg.dir != m.popup.dir {
-			return m.withFooterError(msg.err.Error()), nil
-		}
-		m.popup.running = false
-		m.popup.err = sanitizeLines(msg.err.Error())
-		return m, nil
+		return m.withPopupFailed(msg), nil
 	case overviewMsg:
 		if m.mode != modeOverview {
 			return m, nil
 		}
 		return m.withOverviewLoaded(msg)
 	case overviewFailureMsg:
-		return m.withModeClosed(modeOverview).withFooterError(msg.err.Error()), nil
+		return m.withModeClosed(modeOverview).withFooterFailure(m.failureReport("Load failed", "", msg.err)), nil
 	case gitFailureMsg:
-		return m.withFooterError(msg.err.Error()), nil
+		return m.withFooterFailure(m.failureReport("Load failed", "", msg.err)), nil
+	case actionFailureMsg:
+		return m.withErrorPopup(m.failureReport(msg.title, msg.dir, msg.err)), nil
 	case tea.KeyPressMsg:
+		failure, offersFullError := m.fullFailure()
 		switch {
 		case key.Matches(msg, forceQuitKey):
 			return m, tea.Quit
+		case m.errorPopup.open:
+			return m.updateErrorPopup(msg)
 		case m.popup.editsMessage():
 			return m.updateCommitBox(msg)
 		case m.popup.kind == confirmPopup:
@@ -534,6 +537,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateKeyList(msg)
 		case m.popup.kind == newBranchPopup:
 			return m.updateNewBranchPopup(msg)
+		case key.Matches(msg, fullErrorKey) && offersFullError:
+			return m.withErrorPopup(failure), nil
 		case m.mode == modeOverview:
 			return m.updateOverview(msg)
 		case m.mode == modeBranches:
@@ -565,6 +570,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.scrollWheel(msg.Mouse())
 	}
+	if _, isPaste := msg.(tea.PasteMsg); isPaste && m.errorPopup.open {
+		return m, nil
+	}
 	if m.popup.editsMessage() {
 		return m.updateFocusedField(msg)
 	}
@@ -591,7 +599,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // The lists and the diff take the mouse only while they are on screen with no popup over them.
 func (m Model) acceptsMouse() bool {
-	return m.popup.kind == noPopup && (m.mode == modeBrowsing || m.mode == modeSearching)
+	return m.popup.kind == noPopup && !m.errorPopup.open && (m.mode == modeBrowsing || m.mode == modeSearching)
 }
 
 // A late result closes only the pane it was for, never one opened since.
@@ -811,6 +819,7 @@ func (m Model) withRepository(repository gitrepo.Repository, rejection string) M
 	next.sortingOverviewByWork = m.sortingOverviewByWork
 	next.sortingByWorkOnLastLoad = m.sortingByWorkOnLastLoad
 	next.syncing = m.syncing
+	next.errorPopup = m.errorPopup
 	next.takeFailure = m.takeFailure
 	next.ownerStateFailure = m.ownerStateFailure
 	next.missingWorkTrees = m.missingWorkTrees
@@ -884,12 +893,17 @@ func (m Model) loadUncommitted() tea.Cmd {
 }
 
 func (m Model) withFooterNotice(text string) Model {
-	m.footer = footer{text: sanitizeSingleLine(text), isError: false}
+	m.footer = footer{text: text, isError: false, failure: errorReport{}}
 	return m
 }
 
 func (m Model) withFooterError(text string) Model {
-	m.footer = footer{text: sanitizeSingleLine(text), isError: true}
+	m.footer = footer{text: text, isError: true, failure: errorReport{}}
+	return m
+}
+
+func (m Model) withFooterFailure(failure errorReport) Model {
+	m.footer = footer{text: failure.footerLine(), isError: true, failure: failure}
 	return m
 }
 
@@ -970,6 +984,21 @@ func (m Model) withPopupClosed() Model {
 	m.descriptionBox.Blur()
 	m.branchNameInput.Blur()
 	return m
+}
+
+// A new branch popup stays under the error popup, so the name can be fixed.
+func (m Model) withPopupFailed(msg popupFailureMsg) Model {
+	switch {
+	case msg.dir == m.popup.dir && m.popup.editsMessage():
+		m.popup.running = false
+		m.popup.err = sanitizeLines(msg.err.Error())
+		return m
+	case msg.dir == m.popup.dir && m.popup.kind == newBranchPopup:
+		m.popup.running = false
+	case msg.dir == m.popup.dir:
+		m = m.withPopupClosed()
+	}
+	return m.withErrorPopup(m.failureReport(msg.title, msg.dir, msg.err))
 }
 
 func (m Model) withPopupSucceeded(msg popupSuccessMsg) (Model, tea.Cmd) {
@@ -1522,23 +1551,27 @@ func (m Model) fieldInnerWidth() int {
 }
 
 func (m Model) View() tea.View {
-	var view tea.View
+	var screen string
 	switch {
 	case m.width == 0:
-		view = tea.NewView("")
+		screen = ""
 	case m.popup.kind == commitPopup:
-		view = tea.NewView(m.overlayPopup(m.renderScreen(), m.renderCommitPopup()))
+		screen = m.overlayPopup(m.renderScreen(), m.renderCommitPopup())
 	case m.popup.kind == rewordPopup:
-		view = tea.NewView(m.overlayPopup(m.renderScreen(), m.renderRewordPopup()))
+		screen = m.overlayPopup(m.renderScreen(), m.renderRewordPopup())
 	case m.popup.kind == confirmPopup:
-		view = tea.NewView(m.overlayPopup(m.renderScreen(), m.renderConfirmPopup()))
+		screen = m.overlayPopup(m.renderScreen(), m.renderConfirmPopup())
 	case m.popup.kind == keyListPopup:
-		view = tea.NewView(m.overlayPopup(m.renderScreen(), m.renderKeyListPopup()))
+		screen = m.overlayPopup(m.renderScreen(), m.renderKeyListPopup())
 	case m.popup.kind == newBranchPopup:
-		view = tea.NewView(m.overlayPopup(m.renderScreen(), m.renderNewBranchPopup()))
+		screen = m.overlayPopup(m.renderScreen(), m.renderNewBranchPopup())
 	default:
-		view = tea.NewView(m.renderScreen())
+		screen = m.renderScreen()
 	}
+	if m.width > 0 && m.errorPopup.open {
+		screen = m.overlayPopup(screen, m.renderErrorPopup())
+	}
+	view := tea.NewView(screen)
 	view.AltScreen = true
 	view.MouseMode = tea.MouseModeCellMotion
 	view.ReportFocus = true
@@ -1828,16 +1861,17 @@ func scrollLabel(diffView viewport.Model) string {
 }
 
 func (m Model) renderFooter() string {
-	typing := m.mode == modeSearching || m.typingOverviewQuery()
-	standingFailure := strings.Join(slices.DeleteFunc([]string{m.takeFailure, m.ownerStateFailure},
-		func(failure string) bool { return failure == "" }), ", ")
+	failure, offersFullError := m.fullFailure()
 	switch {
+	case offersFullError:
+		fullError := m.help.ShortHelpView([]key.Binding{fullErrorKey}) + " "
+		errorWidth := max(m.width-lipgloss.Width(fullError)-1, 0)
+		return fitToWidth(" "+errorStyle.Render("✗ "+sanitizeSingleLine(failure.footerLine())), errorWidth) + " " +
+			fullError
 	case m.footer.text != "" && m.footer.isError:
-		return fitToWidth(errorStyle.Render("✗ "+m.footer.text), m.width)
+		return fitToWidth(errorStyle.Render("✗ "+sanitizeSingleLine(m.footer.text)), m.width)
 	case m.footer.text != "":
-		return fitToWidth(successStyle.Render("✓ "+m.footer.text), m.width)
-	case standingFailure != "" && !typing:
-		return fitToWidth(errorStyle.Render("✗ "+standingFailure), m.width)
+		return fitToWidth(successStyle.Render("✓ "+sanitizeSingleLine(m.footer.text)), m.width)
 	case m.typingOverviewQuery():
 		return spaceBetween(" "+m.overviewQuery.View(), m.help.ShortHelpView(filterHelp)+" ", m.width)
 	case m.mode == modeOverview && m.hidingRowsWithNoWork:

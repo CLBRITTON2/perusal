@@ -88,7 +88,7 @@ func leavesTheTableWithTheErrorWhenGitFails(t *testing.T) {
 
 	want := []string{"▌● " + folderGlyph + " second loading..."}
 	require.Equal(t, want, lines)
-	require.Equal(t, "skipped run git status in C:/dev/first", model.footer.text)
+	require.Equal(t, "Load failed: Run git status in C:/dev/first.", model.footer.text)
 }
 
 func overviewLines(model Model) []string {
@@ -349,26 +349,29 @@ func aFailedSyncNamesEachFailure(t *testing.T) {
 		status:          gitrepo.Status{Branch: "main", Tracking: gitrepo.Tracking{Upstream: "origin/main"}},
 	}
 
+	unresolvedFetch := &gitrepo.CommandError{Args: []string{"fetch", "--prune"}, Dir: "C:/dev/org/elsewhere",
+		Message: "fatal: unable to access 'https://example.com/elsewhere.git/': " +
+			"Could not resolve host: example.com", Err: errors.New("exit status 128")}
 	model = update(t, model, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
 		rows: []repositoryRow{synced}, pulled: []string{"first"}, skippedWithChanges: 0,
-		failures: []string{"run git fetch --prune in C:/dev/org/elsewhere: exit status 128",
-			"agent-host org/elsewhere: exit status 1"}})
+		failures: []error{unresolvedFetch, errors.New("agent-host org/elsewhere: the shell exited")}})
 
 	syncingCount := strings.Count(syncing, "syncing...")
 	require.NotNil(t, cmd)
 	require.Equal(t, 2, syncingCount, syncing)
 	require.Equal(t, synced, model.overview.rows[0])
 	require.Empty(t, model.syncing)
-	require.True(t, model.footer.isError)
-	require.Equal(t, "sync failed: run git fetch --prune in C:/dev/org/elsewhere: exit status 128, "+
-		"agent-host org/elsewhere: exit status 1", model.footer.text)
+	require.Equal(t, "Sync all failed", model.errorPopup.report.title)
+	require.Equal(t, []string{"elsewhere: Could not reach the remote. Check your network or the remote's address.",
+		"The shell exited."}, model.errorPopup.report.body)
 }
 
 func aSyncThatPulledNamesThePulledRows(t *testing.T) {
 	overview := overviewWithTwoRepositories(t)
 
 	model := update(t, overview, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
-		rows: []repositoryRow{}, pulled: []string{"first", "org/elsewhere"}, skippedWithChanges: 0, failures: []string{}})
+		rows: []repositoryRow{}, pulled: []string{"first", "org/elsewhere"}, skippedWithChanges: 0,
+		failures: []error{}})
 
 	require.False(t, model.footer.isError)
 	require.Equal(t, "synced every repository, pulled first, org/elsewhere", model.footer.text)
@@ -378,7 +381,7 @@ func aSyncThatPulledNothingSaysSo(t *testing.T) {
 	overview := overviewWithTwoRepositories(t)
 
 	model := update(t, overview, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
-		rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0, failures: []string{}})
+		rows: []repositoryRow{}, pulled: []string{}, skippedWithChanges: 0, failures: []error{}})
 
 	require.Equal(t, "synced every repository, nothing to pull", model.footer.text)
 }
@@ -387,7 +390,7 @@ func aSyncCountsTheRowsSkippedForChanges(t *testing.T) {
 	overview := overviewWithTwoRepositories(t)
 
 	model := update(t, overview, syncedAllMsg{dirs: []string{"C:/dev/first", "C:/dev/org/elsewhere"},
-		rows: []repositoryRow{}, pulled: []string{"first"}, skippedWithChanges: 1, failures: []string{}})
+		rows: []repositoryRow{}, pulled: []string{"first"}, skippedWithChanges: 1, failures: []error{}})
 
 	require.Equal(t, "synced every repository, pulled first, skipped 1 with changes", model.footer.text)
 }
@@ -881,7 +884,7 @@ func deleteActsOnTheFilteredRow(t *testing.T) {
 	require.NotNil(t, check)
 	require.Empty(t, model.footer.text)
 	checkMsg := check()
-	failure, isFailure := checkMsg.(gitFailureMsg)
+	failure, isFailure := checkMsg.(actionFailureMsg)
 	require.True(t, isFailure, "got %#v, want the check to run in fix-dns, whose made up directory fails", checkMsg)
 	require.ErrorContains(t, failure.err, "C:/dev/worktrees/desktop-edge-win/fix-dns")
 
@@ -948,7 +951,7 @@ func aHiddenPendingRowThatFailsIsSkipped(t *testing.T) {
 
 	want := []string{"▌● " + folderGlyph + " second loading..."}
 	require.Equal(t, want, lines)
-	require.Equal(t, "skipped run git status in C:/dev/first", footer)
+	require.Equal(t, "Load failed: Run git status in C:/dev/first.", footer)
 }
 
 func escWhileTypingShowsEveryRow(t *testing.T) {
@@ -1601,14 +1604,14 @@ func TestQuestionMarkListsEveryKey(t *testing.T) {
 func TestATakeFailureStaysInTheFooterUntilItClears(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Files: unstagedFiles()})
 	model = update(t, model, tea.BlurMsg{})
-	model = update(t, model, TakeFailure{Reason: "claude/settings.json would be overwritten"})
+	model = update(t, model, TakeFailure{Err: errors.New("claude/settings.json would be overwritten")})
 
 	model = update(t, model, tea.KeyPressMsg{Code: 'j', Text: "j"})
 	afterKey := plainFooter(model)
 	model = update(t, model, focusOnOne("C:/dev/other"))
 	afterFocusSwitch := plainFooter(model)
 	switchedDir := model.repository.Dir
-	model = update(t, model, TakeFailure{Reason: ""})
+	model = update(t, model, TakeFailure{Err: nil})
 	afterTake := plainFooter(model)
 
 	require.Equal(t, "C:/dev/other", switchedDir)
@@ -1617,19 +1620,19 @@ func TestATakeFailureStaysInTheFooterUntilItClears(t *testing.T) {
 	require.Contains(t, afterTake, "? all keys")
 }
 
-func TestAnOwnerStateFailureShowsBesideATakeFailureUntilAWriteSucceeds(t *testing.T) {
+func TestAnOwnerStateFailureShowsOnceTheTakeFailureClearsUntilAWriteSucceeds(t *testing.T) {
 	model := reviewingRepository(t, gitrepo.Status{Files: unstagedFiles()})
 	model = update(t, model, tea.BlurMsg{})
-	model = update(t, model, TakeFailure{Reason: "a.go would be overwritten"})
+	model = update(t, model, TakeFailure{Err: errors.New("a.go would be overwritten")})
 	model = update(t, model, OwnerStateFailure{Reason: "owner state not written: ssh agent-host: the shell exited"})
 	bothFailed := plainFooter(model)
-	model = update(t, model, TakeFailure{Reason: ""})
+	model = update(t, model, TakeFailure{Err: nil})
 	writeFailed := plainFooter(model)
 	model = update(t, model, OwnerStateFailure{Reason: ""})
 	written := plainFooter(model)
 
-	require.Contains(t, bothFailed, "a.go would be overwritten, owner state not written: ssh agent-host")
-	require.Contains(t, writeFailed, "✗ owner state not written: ssh agent-host")
+	require.Contains(t, bothFailed, "✗ Take failed: a.go would be overwritten.")
+	require.Contains(t, writeFailed, "✗ Owner state failed: The shell exited.")
 	require.Contains(t, written, "? all keys")
 }
 

@@ -101,6 +101,23 @@ func TestMissingWorkTreeOffer(t *testing.T) {
 	t.Run("enterLeavesTheOfferOpenWithoutCreating", enterLeavesTheOfferOpenWithoutCreating)
 	t.Run("escEndsTheOfferForThisRun", escEndsTheOfferForThisRun)
 	t.Run("aRepositorySwitchReopensTheOffer", aRepositorySwitchReopensTheOffer)
+	t.Run("theOfferWaitsForTheErrorPopupToClose", theOfferWaitsForTheErrorPopupToClose)
+}
+
+func theOfferWaitsForTheErrorPopupToClose(t *testing.T) {
+	model := New(findNothing, openAnything, refuseToCreate, AgentHost{})
+	model = update(t, model, tea.WindowSizeMsg{Width: 120, Height: 30})
+	model = update(t, model, actionFailureMsg{title: "Fetch failed", dir: "C:/dev/repo", err: errors.New("offline")})
+
+	model = update(t, model, focus.Focus{Repositories: []gitrepo.Repository{}, Refusals: []error{},
+		MissingWorkTrees: []focus.MissingWorkTree{missingClaudeX()}})
+	model = update(t, model, pollTickMsg{})
+	underTheErrorPopup := model.popup.kind
+	model = update(t, model, tea.KeyPressMsg{Code: tea.KeyEscape})
+	model = update(t, model, pollTickMsg{})
+
+	require.Equal(t, noPopup, underTheErrorPopup)
+	require.Equal(t, confirmPopup, model.popup.kind)
 }
 
 func aRepositorySwitchReopensTheOffer(t *testing.T) {
@@ -435,8 +452,8 @@ func aFailedAgentRemoveStopsTheDelete(t *testing.T) {
 
 	require.Contains(t, popup, "deleting...")
 	require.Equal(t, []string{"C:/dev/repo"}, ownerClones)
-	require.Equal(t, confirmPopup, model.popup.kind)
-	require.Equal(t, "fatal: cannot remove a locked working tree", model.popup.err)
+	require.Equal(t, noPopup, model.popup.kind)
+	require.Equal(t, []string{"Cannot remove a locked working tree."}, model.errorPopup.report.body)
 }
 
 func aDeleteClosesThePopupAndReloadsTheList(t *testing.T) {
@@ -563,7 +580,7 @@ func aLinkedWorkTreeRunsTheCheck(t *testing.T) {
 	require.NotNil(t, cmd)
 	require.Empty(t, model.footer.text)
 	checkMsg := cmd()
-	failure, isFailure := checkMsg.(gitFailureMsg)
+	failure, isFailure := checkMsg.(actionFailureMsg)
 	require.True(t, isFailure)
 	require.ErrorContains(t, failure.err, "C:/dev/worktrees/repo/fix")
 }

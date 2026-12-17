@@ -58,7 +58,7 @@ func follow(rules focus.Rules) (followErr error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var results <-chan focus.Result
-	var takeFailures <-chan string
+	var takeFailures <-chan error
 	var ownerStateFailures <-chan string
 	var createWorkTree ui.WorkTreeCreator
 	var agentHost ui.AgentHost
@@ -119,7 +119,7 @@ func follow(rules focus.Rules) (followErr error) {
 }
 
 // forwardResults returns when results closes. takeFailures is nil when the agent works locally, which blocks its case.
-func forwardResults(program *tea.Program, results <-chan focus.Result, takeFailures <-chan string,
+func forwardResults(program *tea.Program, results <-chan focus.Result, takeFailures <-chan error,
 	ownerStateFailures <-chan string, focusFile string) {
 	for {
 		select {
@@ -138,7 +138,7 @@ func forwardResults(program *tea.Program, results <-chan focus.Result, takeFailu
 				takeFailures = nil
 				continue
 			}
-			program.Send(ui.TakeFailure{Reason: failure})
+			program.Send(ui.TakeFailure{Err: failure})
 		case failure, open := <-ownerStateFailures:
 			if !open {
 				ownerStateFailures = nil

@@ -16,7 +16,7 @@ func TestPush(t *testing.T) {
 	t.Run("pushSendsTheCommitAheadToTheUpstream", pushSendsTheCommitAheadToTheUpstream)
 	t.Run("publishSendsABranchTrackingMainToItsOwnName", publishSendsABranchTrackingMainToItsOwnName)
 	t.Run("forcePushReplacesAnAmendedPushedCommit", forcePushReplacesAnAmendedPushedCommit)
-	t.Run("pushToAMissingRemoteShowsGitsError", pushToAMissingRemoteShowsGitsError)
+	t.Run("pushToAMissingRemoteSaysItCouldNotReachIt", pushToAMissingRemoteSaysItCouldNotReachIt)
 }
 
 func pushSendsTheCommitAheadToTheUpstream(t *testing.T) {
@@ -74,7 +74,7 @@ func forcePushReplacesAnAmendedPushedCommit(t *testing.T) {
 	require.Equal(t, "refs/heads/main "+amendedHead, remoteHeads)
 }
 
-func pushToAMissingRemoteShowsGitsError(t *testing.T) {
+func pushToAMissingRemoteSaysItCouldNotReachIt(t *testing.T) {
 	clone := filepath.Join(t.TempDir(), "project")
 	bare := testutil.CloneThroughBareOrigin(t, clone)
 	testutil.WriteFile(t, filepath.Join(clone, "notes.txt"), "first line\nadded line\n")
@@ -86,5 +86,5 @@ func pushToAMissingRemoteShowsGitsError(t *testing.T) {
 	perusal.SendKeys(t, "P")
 	perusal.WaitForText(t, "push main to origin/main")
 	perusal.SendKeys(t, "\r")
-	perusal.WaitForText(t, "Could not read from remote repository")
+	perusal.WaitForText(t, "Could not reach origin. Check your network or the remote's address.")
 }

@@ -96,7 +96,7 @@ func remoteOnlyBranches(branches []gitrepo.Branch, remoteBranches []gitrepo.Remo
 
 func (r repositoryRequest) fetchBranches() tea.Msg {
 	if err := r.repository.Fetch(context.Background()); err != nil {
-		return gitFailureMsg{err: err}
+		return actionFailureMsg{title: "Fetch failed", dir: r.repository.Dir, err: err}
 	}
 	return branchesFetchedMsg{dir: r.repository.Dir}
 }
@@ -108,7 +108,7 @@ type branchRequest struct {
 
 func (r branchRequest) switchTo() tea.Msg {
 	if err := r.repository.Switch(context.Background(), r.branch); err != nil {
-		return gitFailureMsg{err: err}
+		return actionFailureMsg{title: "Switch failed", dir: r.repository.Dir, err: err}
 	}
 	return branchSwitchMsg{dir: r.repository.Dir, branch: r.branch}
 }
@@ -120,7 +120,7 @@ type remoteBranchRequest struct {
 
 func (r remoteBranchRequest) switchTo() tea.Msg {
 	if err := r.repository.SwitchTracking(context.Background(), r.remoteBranch.Ref); err != nil {
-		return gitFailureMsg{err: err}
+		return actionFailureMsg{title: "Switch failed", dir: r.repository.Dir, err: err}
 	}
 	return branchSwitchMsg{dir: r.repository.Dir, branch: r.remoteBranch.Name}
 }
@@ -133,13 +133,14 @@ type newBranchRequest struct {
 
 func (r newBranchRequest) create() tea.Msg {
 	if err := r.repository.CreateBranch(context.Background(), r.branch, r.start); err != nil {
-		return popupFailureMsg{dir: r.repository.Dir, err: err}
+		return popupFailureMsg{title: "Create branch failed", dir: r.repository.Dir, err: err}
 	}
 	return branchSwitchMsg{dir: r.repository.Dir, branch: r.branch}
 }
 
 func (r branchRequest) delete() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.DeleteBranch(context.Background(), r.branch), "deleted "+r.branch)
+	err := r.repository.DeleteBranch(context.Background(), r.branch)
+	return popupResult("Delete branch failed", r.repository.Dir, err, "deleted "+r.branch)
 }
 
 func (m Model) openBranches() (tea.Model, tea.Cmd) {
@@ -213,7 +214,7 @@ func (m Model) switchToSelectedBranch() (tea.Model, tea.Cmd) {
 		return m, func() tea.Msg {
 			repository, err := openRepository(context.Background(), branch.OtherWorkTree)
 			if err != nil {
-				return gitFailureMsg{err: err}
+				return actionFailureMsg{title: "Open failed", dir: branch.OtherWorkTree, err: err}
 			}
 			return workTreeOpenedMsg{repository: repository}
 		}

@@ -147,40 +147,48 @@ func agentSwitchToANewBranchAtTheSameCommitIsTaken(t *testing.T) {
 }
 
 // The agent's commit changes the file the owner edited, so its take fails until the owner undoes the edit. The owner
-// scan, every 15 s, retries it too. The footer names the temp dirs, so the whole error needs a 400-wide screen.
+// scan, every 15 s, retries it too.
 func failedTakeRunsAgainOnlyOnceWhatItReadChanges(t *testing.T) {
 	traceDir := traceGitProcesses(t)
 	agentClone, ownerClone, config := agentAndOwnerClonesOfOneOrigin(t)
-	perusal := testutil.StartPerusalFollowWithConfig(t, config, 400, 40)
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 160, 40)
 	perusal.WaitForText(t, "working tree clean")
 	firstCommit := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
 	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/main", firstCommit)
 	testutil.WriteFile(t, filepath.Join(ownerClone, "notes.txt"), "owner edit\n")
 	testutil.WriteFile(t, filepath.Join(agentClone, "notes.txt"), "agent edit\n")
 	testutil.GitOutput(t, agentClone, "commit", "--all", "--message", "Edit notes")
-	perusal.WaitForText(t, "take the agent's commit")
+	footer := perusal.WaitForText(t, "Take failed: You have uncommitted changes")
+	perusal.SendKeys(t, "e")
+	popup := perusal.WaitForText(t, "esc close")
+	perusal.SendKeys(t, "\x1b")
+	perusal.WaitForTextGone(t, "esc close")
 	tracedAfterFailure := traceFiles(t, traceDir)
 	// The wait polls every 2 s.
 	time.Sleep(6 * time.Second)
 	takesWhileFailing := tracedTakes(t, traceDir, tracedAfterFailure)
-	screenWhileFailing := perusal.WaitForText(t, "take the agent's commit")
+	perusal.WaitForText(t, "Take failed: You have uncommitted changes")
 	tracedBeforeCommit := traceFiles(t, traceDir)
 	testutil.CommitNewFile(t, agentClone, "agent.txt")
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		takesAfterCommit := tracedTakes(t, traceDir, tracedBeforeCommit)
 		assert.Positive(collect, takesAfterCommit)
 	}, 10*time.Second, 100*time.Millisecond)
-	screenAfterCommit := perusal.WaitForText(t, "take the agent's commit")
+	afterRepeat := perusal.WaitForText(t, "Take failed: You have uncommitted changes")
 	lastCommit := testutil.GitOutput(t, agentClone, "rev-parse", "HEAD")
 	undoneAt := time.Now()
 	testutil.GitOutput(t, ownerClone, "checkout", "--", "notes.txt")
 	waitForTakenCommit(t, ownerClone, "refs/perusal/taken/heads/main", lastCommit)
 	takenAfterUndo := time.Since(undoneAt)
-	perusal.WaitForTextGone(t, "take the agent's commit")
+	perusal.WaitForTextGone(t, "Take failed")
 	require.LessOrEqual(t, takesWhileFailing, 1)
 	require.Less(t, takenAfterUndo, 5*time.Second)
-	require.Contains(t, screenWhileFailing, "notes.txt")
-	require.Contains(t, screenAfterCommit, "notes.txt")
+	require.Contains(t, footer, "e full error")
+	require.Contains(t, popup, "│ Take failed")
+	require.Contains(t, popup, "You have uncommitted changes that this would overwrite.")
+	require.NotContains(t, popup, "run git")
+	require.Contains(t, afterRepeat, "e full error")
+	require.NotContains(t, afterRepeat, "esc close")
 }
 
 // Every take of a branch starts with check-ref-format, which nothing else in perusal runs, and which opens no
@@ -206,26 +214,24 @@ func waitForTakenCommit(t *testing.T, ownerClone string, takenRef string, commit
 	}, 10*time.Second, 100*time.Millisecond)
 }
 
-// The footer names the temp dirs, so the whole error needs a 400-wide screen.
 func agentHostErrorShowsUntilTheHostIsReachableAgain(t *testing.T) {
 	unreachableFlag := filepath.Join(t.TempDir(), "unreachable")
 	t.Setenv("PERUSAL_E2E_UNREACHABLE_FLAG", unreachableFlag)
 	agentClone, _, config := agentAndOwnerClonesOfOneOrigin(t)
-	perusal := testutil.StartPerusalFollowWithConfig(t, config, 400, 40)
+	perusal := testutil.StartPerusalFollowWithConfig(t, config, 160, 40)
 	perusal.WaitForText(t, "working tree clean")
 	// Only a scan that succeeded pairs the clones, and writes the owner state, and the next scan is 15 s away.
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		assert.FileExists(collect, config.OwnerStateFile)
 	}, 10*time.Second, 100*time.Millisecond)
 	testutil.WriteFile(t, unreachableFlag, "")
-	screen := perusal.WaitForText(t, "Connection refused")
+	screen := perusal.WaitForText(t, "Could not reach the agent host.")
 	require.NotContains(t, screen, "kill the shell")
-	require.Contains(t, screen, "exit: exit status 255")
 	err := os.Remove(unreachableFlag)
 	require.NoError(t, err)
 	testutil.CommitNewFile(t, agentClone, "agent.txt")
 	perusal.WaitForText(t, "agent.txt")
-	perusal.WaitForTextGone(t, "Connection refused")
+	perusal.WaitForTextGone(t, "Could not reach the agent host.")
 }
 
 func configWithoutARequiredKeyFailsNamingTheKey(t *testing.T) {
@@ -406,7 +412,8 @@ func syncAllNamesTheAgentHostAndPathOfAFailedFetch(t *testing.T) {
 	testutil.GitOutput(t, agentClone, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing"))
 	perusal := startFollowOnTheOverview(t, config)
 	perusal.SendKeys(t, "F")
-	perusal.WaitForText(t, "sync failed: agent-host project: fetch origin in the agent's copy")
+	popup := waitForErrorPopup(t, perusal, "Sync all failed")
+	require.Contains(t, popup, "agent-host project: Could not reach the remote.")
 	ownerHead := testutil.GitOutput(t, ownerClone, "rev-parse", "HEAD")
 	require.Equal(t, pushed, ownerHead)
 	// The owner state is written again at the next scan, 15 s after the last one.
@@ -436,7 +443,8 @@ func syncAllShowsAnUnreachableAgentHostOnce(t *testing.T) {
 	perusal := startFollowOnTheOverview(t, config)
 	testutil.WriteFile(t, unreachableFlag, "")
 	perusal.SendKeys(t, "F")
-	perusal.WaitForText(t, "sync failed: agent-host: fetch origin in the agent's copies")
+	popup := waitForErrorPopup(t, perusal, "Sync all failed")
+	require.Contains(t, popup, "agent-host: Could not reach the agent host.")
 	// The owner state reaches the host again at the next scan, 15 s after the last one.
 	require.NoError(t, os.Remove(unreachableFlag))
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {

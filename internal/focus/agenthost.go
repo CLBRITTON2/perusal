@@ -23,15 +23,15 @@ import (
 // changed. It takes the agent's new commits into each paired work tree whose agent copy changed. A paired work tree is
 // one under rules.OwnerDir whose agent copy exists at the same path under rules.AgentDir, found again when the focus
 // changes and every 15 seconds. When the failed takes and refused paired work trees change, it sends their errors
-// joined on the second channel, and an empty string once every take succeeds again. While a focused path has no owner
+// joined on the second channel, and nil once every take succeeds again. While a focused path has no owner
 // copy, it resolves the focus file every poll, so a worktree the owner adds, by hand or with CreateWorkTree, is picked
 // up with no change to the focus file. Each take holds takeLock. The owner state carries lastSyncAll as it is at each
 // write. Every channel closes when ctx ends.
 func FollowAgentHost(ctx context.Context, rules Rules, session *agenthost.Session, waitTimeout time.Duration,
 	readOwnerWorkTree OwnerWorkTreeReader, takeLock *sync.Mutex,
-	lastSyncAll *LastSyncAll) (<-chan Result, <-chan string, <-chan string) {
+	lastSyncAll *LastSyncAll) (<-chan Result, <-chan error, <-chan string) {
 	results := make(chan Result)
-	takeFailures := make(chan string)
+	takeFailures := make(chan error)
 	ownerStateFailures := make(chan string)
 	go pollAgentHost(ctx, rules, session, waitTimeout, readOwnerWorkTree, takeLock, lastSyncAll, results, takeFailures,
 		ownerStateFailures)
@@ -234,7 +234,7 @@ func existingAgentDirs(ctx context.Context, run func(ctx context.Context, script
 
 func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session, waitTimeout time.Duration,
 	readOwnerWorkTree OwnerWorkTreeReader, takeLock *sync.Mutex, lastSyncAll *LastSyncAll, results chan<- Result,
-	takeFailures chan<- string, ownerStateFailures chan<- string) {
+	takeFailures chan<- error, ownerStateFailures chan<- string) {
 	defer close(results)
 	defer close(takeFailures)
 	defer close(ownerStateFailures)
@@ -348,24 +348,31 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 				failedTakes[head.Dir] = newFailedTake(takenRepositories[index], head, takeErrs[index])
 			}
 		}
-		failures := slices.Clone(paired.refusals)
+		failures := []error{}
+		for _, refusal := range paired.refusals {
+			failures = append(failures, errors.New(refusal))
+		}
 		if waitErr != nil {
-			failures = append(failures, waitErr.Error())
+			failures = append(failures, waitErr)
 		}
 		if scanErr != nil {
-			failures = append(failures, scanErr.Error())
+			failures = append(failures, scanErr)
 		}
 		for _, agentDir := range paired.agentDirs {
 			if failed, hasFailed := failedTakes[agentDir]; hasFailed {
-				failures = append(failures, failed.failure)
+				failures = append(failures, failed.err)
 			}
 		}
-		takeFailure := strings.Join(failures, ", ")
+		failureTexts := []string{}
+		for _, failure := range failures {
+			failureTexts = append(failureTexts, failure.Error())
+		}
+		takeFailure := strings.Join(failureTexts, ", ")
 		if takeFailure != lastTakeFailure {
 			select {
 			case <-ctx.Done():
 				return
-			case takeFailures <- takeFailure:
+			case takeFailures <- errors.Join(failures...):
 			}
 			lastTakeFailure = takeFailure
 		}
@@ -404,8 +411,8 @@ func pollAgentHost(ctx context.Context, rules Rules, session *agenthost.Session,
 
 // failedTake is a take's failure and what the take read, so it is retried only once one of those changes.
 type failedTake struct {
-	failure string
-	stamps  takeStamps
+	err    error
+	stamps takeStamps
 }
 
 // When the stamps cannot be read, the empty stamps it keeps never match, and the error joins the failure.
@@ -417,9 +424,9 @@ func newFailedTake(repository gitrepo.Repository, head agenthost.Head, takeErr e
 	}
 	stamps, err := readTakeStamps(repository, head, changedPaths)
 	if err != nil {
-		return failedTake{failure: takeErr.Error() + ", " + err.Error(), stamps: takeStamps{}}
+		return failedTake{err: fmt.Errorf("%w, %w", takeErr, err), stamps: takeStamps{}}
 	}
-	return failedTake{failure: takeErr.Error(), stamps: stamps}
+	return failedTake{err: takeErr, stamps: stamps}
 }
 
 // takeStamps is what a take reads: the agent's HEAD, the owner's git state files, which hold the commit the last

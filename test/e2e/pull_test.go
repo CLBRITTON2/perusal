@@ -23,7 +23,7 @@ func TestPull(t *testing.T) {
 		syncAllPullsAWorkTreeTrackingAnotherRemoteThanItsClone)
 	t.Run("rebaseMovesABranchOntoTheDefaultBranch", rebaseMovesABranchOntoTheDefaultBranch)
 	t.Run("cherryPickPutsAWorkTreeBranchsCommitOnMain", cherryPickPutsAWorkTreeBranchsCommitOnMain)
-	t.Run("pullFromAMissingRemoteShowsGitsError", pullFromAMissingRemoteShowsGitsError)
+	t.Run("pullFromAMissingRemoteSaysItCouldNotReachIt", pullFromAMissingRemoteSaysItCouldNotReachIt)
 	t.Run("syncAllWithNothingNewKeepsTheRowsThenPullsANewCommit",
 		syncAllWithNothingNewKeepsTheRowsThenPullsANewCommit)
 }
@@ -96,12 +96,13 @@ func syncAllShowsAFailedFetchAndSyncsTheOtherRows(t *testing.T) {
 	require.NoError(t, err)
 	testutil.DenyGuestWritesToGitDir(t, project)
 	testutil.DenyGuestWritesToGitDir(t, broken)
-	// The footer is one line, cut at the screen width, and git names both temp dirs in each failure.
-	perusal := startPerusalOnTheOverview(t, ownerDir, project, 1200, "repositories")
+	perusal := startPerusalOnTheOverview(t, ownerDir, project, 160, "repositories")
 	perusal.WaitForTextGone(t, "loading...")
 	perusal.SendKeys(t, "F")
-	screen := perusal.WaitForText(t, "sync failed: run git fetch --porcelain --prune origin in "+filepath.ToSlash(broken))
-	require.Equal(t, 1, strings.Count(screen, "run git fetch"))
+	popup := waitForErrorPopup(t, perusal, "Sync all failed")
+	unreachableCount := strings.Count(popup, "Could not reach origin.")
+	require.Equal(t, 1, unreachableCount)
+	require.Contains(t, popup, "broken · main: Could not reach origin.")
 	projectHead := testutil.GitOutput(t, project, "rev-parse", "HEAD")
 	require.Equal(t, projectCommit, projectHead)
 }
@@ -191,17 +192,17 @@ func cherryPickPutsAWorkTreeBranchsCommitOnMain(t *testing.T) {
 	require.Equal(t, featureTree, mainTree)
 }
 
-func pullFromAMissingRemoteShowsGitsError(t *testing.T) {
+func pullFromAMissingRemoteSaysItCouldNotReachIt(t *testing.T) {
 	ownerDir := t.TempDir()
 	clone := filepath.Join(ownerDir, "project")
 	bare := testutil.CloneThroughBareOrigin(t, clone)
 	err := os.RemoveAll(bare)
 	require.NoError(t, err)
 	testutil.DenyGuestWritesToGitDir(t, clone)
-	// The footer is one line, cut at the screen width, and git names both temp dirs in it.
-	perusal := startPerusalOnTheOverview(t, ownerDir, clone, 320, "nothing to pull")
+	perusal := startPerusalOnTheOverview(t, ownerDir, clone, 160, "nothing to pull")
 	perusal.SendKeys(t, "p")
-	perusal.WaitForText(t, "does not appear to be a git repository")
+	popup := waitForErrorPopup(t, perusal, "Pull failed")
+	require.Contains(t, popup, "Could not reach the remote. Check your network or the remote's address.")
 }
 
 // alpha's status poll runs during the sync too, so its status calls are left out.

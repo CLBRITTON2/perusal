@@ -39,16 +39,17 @@ type workTreeCreateRequest struct {
 func (r workTreeCreateRequest) create() tea.Msg {
 	base, err := r.createWorkTree(context.Background(), r.missing)
 	if err != nil {
-		return popupResult(r.missing.Dir, err, "")
+		return popupResult("Create work tree failed", r.missing.Dir, err, "")
 	}
-	return popupResult(r.missing.Dir, nil, "created worktree "+r.missing.RelativePath+" at "+base[:7])
+	return popupResult("Create work tree failed", r.missing.Dir, nil,
+		"created worktree "+r.missing.RelativePath+" at "+base[:7])
 }
 
 // withWorkTreeOffer asks about the first missing worktree not answered yet. An offer closed without an answer, as by
 // a repository switch, is asked again, and an answered one is not asked again this run, so an agent naming worktrees
 // cannot keep the popup up. It waits while another popup or the search is open.
 func (m Model) withWorkTreeOffer() Model {
-	if m.createWorkTree == nil || m.popup.kind != noPopup || m.mode == modeSearching {
+	if m.createWorkTree == nil || m.popup.kind != noPopup || m.errorPopup.open || m.mode == modeSearching {
 		return m
 	}
 	for _, missing := range m.missingWorkTrees {
@@ -134,30 +135,30 @@ func (r workTreeDeleteRequest) check() tea.Msg {
 	branchRef := "refs/heads/" + r.row.workTree.Branch
 	workTreeStatus, err := r.row.repository.Status(ctx)
 	if err != nil {
-		return gitFailureMsg{err: err}
+		return actionFailureMsg{title: "Delete work tree failed", dir: r.row.workTree.Path, err: err}
 	}
 	defaultBranch, err := r.repository.DefaultBranch(ctx)
 	if err != nil {
-		return gitFailureMsg{err: err}
+		return actionFailureMsg{title: "Delete work tree failed", dir: r.row.workTree.Path, err: err}
 	}
 	mergedIntoDefault := false
 	if defaultBranch.Ref != "" {
 		mergedIntoDefault, err = r.repository.MergedInto(ctx, branchRef, defaultBranch.Ref)
 		if err != nil {
-			return gitFailureMsg{err: err}
+			return actionFailureMsg{title: "Delete work tree failed", dir: r.row.workTree.Path, err: err}
 		}
 	}
 	if r.agentHost.Name != "" {
 		r.agentWorkTree, err = r.agentHost.ReadWorkTree(ctx, r.row.workTree.Path)
 		if err != nil {
-			return gitFailureMsg{err: err}
+			return actionFailureMsg{title: "Delete work tree failed", dir: r.row.workTree.Path, err: err}
 		}
 	}
 	agentTaken := false
 	if r.agentWorkTree.Exists && r.agentWorkTree.Head.Branch == branchRef {
 		agentTaken, err = r.repository.HasTaken(ctx, r.agentWorkTree.Head)
 		if err != nil {
-			return gitFailureMsg{err: err}
+			return actionFailureMsg{title: "Delete work tree failed", dir: r.row.workTree.Path, err: err}
 		}
 	}
 	return workTreeDeleteCheckMsg{request: r, uncommitted: len(workTreeStatus.Files) > 0, defaultBranch: defaultBranch,
@@ -213,11 +214,11 @@ func (r workTreeDeleteRequest) delete() tea.Msg {
 	ctx := context.Background()
 	if r.agentWorkTree.Exists {
 		if err := r.agentHost.RemoveWorkTree(ctx, r.ownerClone, r.agentWorkTree); err != nil {
-			return popupResult(r.repository.Dir, err, "")
+			return popupResult("Delete work tree failed", r.repository.Dir, err, "")
 		}
 	}
 	if err := r.repository.RemoveWorkTree(ctx, r.row.workTree); err != nil {
-		return popupResult(r.repository.Dir, err, "")
+		return popupResult("Delete work tree failed", r.repository.Dir, err, "")
 	}
 	return workTreeDeletedMsg{success: popupSuccessMsg{dir: r.repository.Dir, notice: "deleted " + r.folder}}
 }

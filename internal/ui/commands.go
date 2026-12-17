@@ -39,9 +39,9 @@ type FocusRejection struct {
 }
 
 // TakeFailure goes to the footer and keeps the review, since the owner's copy still holds the last taken commit.
-// An empty Reason means every take succeeds again.
+// A nil Err means every take succeeds again.
 type TakeFailure struct {
-	Reason string
+	Err error
 }
 
 type OwnerStateFailure struct {
@@ -124,8 +124,9 @@ type popupSuccessMsg struct {
 }
 
 type popupFailureMsg struct {
-	dir string
-	err error
+	title string
+	dir   string
+	err   error
 }
 
 type gitFailureMsg struct {
@@ -218,27 +219,28 @@ func diffedPaths(dir string, status gitrepo.Status) []string {
 }
 
 func (r repositoryRequest) stageAll() tea.Msg {
-	return indexChangeResult(r.repository.Dir, r.repository.StageAll(context.Background()))
+	return indexChangeResult("Stage failed", r.repository.Dir, r.repository.StageAll(context.Background()))
 }
 
 func (r repositoryRequest) unstageAll() tea.Msg {
-	return indexChangeResult(r.repository.Dir, r.repository.UnstageAll(context.Background()))
+	return indexChangeResult("Unstage failed", r.repository.Dir, r.repository.UnstageAll(context.Background()))
 }
 
 func (r repositoryRequest) discardAll() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.DiscardAll(context.Background()), "discarded all changes")
+	return popupResult("Discard failed", r.repository.Dir, r.repository.DiscardAll(context.Background()),
+		"discarded all changes")
 }
 
-func indexChangeResult(dir string, err error) tea.Msg {
+func indexChangeResult(title string, dir string, err error) tea.Msg {
 	if err != nil {
-		return gitFailureMsg{err: err}
+		return actionFailureMsg{title: title, dir: dir, err: err}
 	}
 	return indexChangeMsg{dir: dir}
 }
 
-func popupResult(dir string, err error, notice string) tea.Msg {
+func popupResult(title string, dir string, err error, notice string) tea.Msg {
 	if err != nil {
-		return popupFailureMsg{dir: dir, err: err}
+		return popupFailureMsg{title: title, dir: dir, err: err}
 	}
 	return popupSuccessMsg{dir: dir, notice: notice}
 }
@@ -278,11 +280,12 @@ type pushRequest struct {
 }
 
 func (r pushRequest) push() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.Push(context.Background(), r.branch), "pushed to origin/"+r.branch)
+	return popupResult("Push failed", r.repository.Dir, r.repository.Push(context.Background(), r.branch),
+		"pushed to origin/"+r.branch)
 }
 
 func (r pushRequest) forcePush() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.ForcePush(context.Background(), r.branch),
+	return popupResult("Force push failed", r.repository.Dir, r.repository.ForcePush(context.Background(), r.branch),
 		"pushed to origin/"+r.branch)
 }
 
@@ -292,7 +295,7 @@ type publishRequest struct {
 }
 
 func (r publishRequest) publish() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.Publish(context.Background(), r.branch),
+	return popupResult("Publish failed", r.repository.Dir, r.repository.Publish(context.Background(), r.branch),
 		"published "+r.branch+" to origin")
 }
 
@@ -302,7 +305,7 @@ type amendRequest struct {
 }
 
 func (r amendRequest) amend() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.Amend(context.Background(), r.commit.Hash),
+	return popupResult("Amend failed", r.repository.Dir, r.repository.Amend(context.Background(), r.commit.Hash),
 		"amended "+r.commit.ShortHash+" "+r.commit.Summary)
 }
 
@@ -313,8 +316,8 @@ type rewordRequest struct {
 }
 
 func (r rewordRequest) reword() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.Reword(context.Background(), r.commit.Hash, r.message),
-		"reworded "+r.commit.ShortHash)
+	err := r.repository.Reword(context.Background(), r.commit.Hash, r.message)
+	return popupResult("Reword failed", r.repository.Dir, err, "reworded "+r.commit.ShortHash)
 }
 
 type fileRequest struct {
@@ -351,15 +354,16 @@ func (r fileDiffRequest) load() tea.Msg {
 }
 
 func (r fileRequest) stage() tea.Msg {
-	return indexChangeResult(r.repository.Dir, r.repository.Stage(context.Background(), r.file))
+	return indexChangeResult("Stage failed", r.repository.Dir, r.repository.Stage(context.Background(), r.file))
 }
 
 func (r fileRequest) unstage() tea.Msg {
-	return indexChangeResult(r.repository.Dir, r.repository.Unstage(context.Background(), r.file))
+	return indexChangeResult("Unstage failed", r.repository.Dir, r.repository.Unstage(context.Background(), r.file))
 }
 
 func (r fileRequest) discard() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.Discard(context.Background(), r.file), "discarded "+r.file.Path)
+	return popupResult("Discard failed", r.repository.Dir, r.repository.Discard(context.Background(), r.file),
+		"discarded "+r.file.Path)
 }
 
 type commitDiffRequest struct {
@@ -517,7 +521,7 @@ type commitRequest struct {
 func (r commitRequest) commit() tea.Msg {
 	summary, err := r.repository.Commit(context.Background(), r.message)
 	if err != nil {
-		return popupFailureMsg{dir: r.repository.Dir, err: err}
+		return popupFailureMsg{title: "Commit failed", dir: r.repository.Dir, err: err}
 	}
 	return commitMsg{dir: r.repository.Dir, summary: summary}
 }

@@ -17,7 +17,7 @@ type stashPopMsg struct {
 }
 
 func (r repositoryRequest) stash() tea.Msg {
-	return indexChangeResult(r.repository.Dir, r.repository.Stash(context.Background()))
+	return indexChangeResult("Stash failed", r.repository.Dir, r.repository.Stash(context.Background()))
 }
 
 type stashRequest struct {
@@ -27,13 +27,14 @@ type stashRequest struct {
 
 func (r stashRequest) pop() tea.Msg {
 	if err := r.repository.PopStash(context.Background(), r.stash); err != nil {
-		return gitFailureMsg{err: err}
+		return actionFailureMsg{title: "Pop failed", dir: r.repository.Dir, err: err}
 	}
 	return stashPopMsg{dir: r.repository.Dir, ref: r.stash.Ref}
 }
 
 func (r stashRequest) drop() tea.Msg {
-	return popupResult(r.repository.Dir, r.repository.DropStash(context.Background(), r.stash), "dropped "+r.stash.Ref)
+	return popupResult("Drop failed", r.repository.Dir, r.repository.DropStash(context.Background(), r.stash),
+		"dropped "+r.stash.Ref)
 }
 
 type stashDiffRequest struct {
